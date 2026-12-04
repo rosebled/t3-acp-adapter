@@ -123,11 +123,19 @@ async function main(): Promise<void> {
       threadId = session.sessionId;
       write(`session/new: ${session.sessionId}`);
 
+      const cancelAfter = Number(process.env.T3_ACP_SMOKE_CANCEL_AFTER_MS ?? "");
+      const started = Date.now();
+      if (cancelAfter > 0) {
+        setTimeout(() => {
+          write(`sending session/cancel after ${cancelAfter} ms`);
+          void context.notify(acp.methods.agent.session.cancel, { sessionId: session.sessionId });
+        }, cancelAfter);
+      }
       const result = await context.request(acp.methods.agent.session.prompt, {
         sessionId: session.sessionId,
         prompt: [{ type: "text", text: prompt }],
       });
-      write(`stopReason: ${result.stopReason}`);
+      write(`stopReason: ${result.stopReason} after ${Date.now() - started} ms`);
     });
   } catch (error) {
     failure = error;

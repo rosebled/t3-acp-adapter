@@ -61,7 +61,7 @@ export class T3RpcSocket {
       };
       const onError = (event: Event) => {
         socket.removeEventListener("open", onOpen);
-        const raw = "message" in event && typeof event.message === "string" ? event.message : "connection failed";
+        const raw = "message" in event && typeof event.message === "string" && event.message !== "" ? event.message : "connection failed";
         const message = raw.replace(/wsTicket=[^&\s]*/g, "wsTicket=…");
         reject(new RpcTransportError(`Could not open the T3 websocket: ${message}`));
       };

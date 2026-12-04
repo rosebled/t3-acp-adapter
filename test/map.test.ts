@@ -212,3 +212,12 @@ test("turns a unified diff into per-hunk diff content", () => {
   assert.equal(tool?.content?.[0]?.type, "diff");
   assert.deepEqual(diffHunks("not a diff at all"), []);
 });
+
+test("diff parsing uses hunk line counts and refuses multi-file diffs", () => {
+  const tricky = ["--- a/x", "+++ b/x", "@@ -1,2 +1,2 @@", "--- not a header", "+++ also content", " same"].join("\n");
+  assert.deepEqual(diffHunks(tricky), [
+    { oldText: "-- not a header\nsame", newText: "++ also content\nsame" },
+  ]);
+  const twoFiles = ["--- a/a.ts", "+++ b/a.ts", "@@ -1,1 +1,1 @@", "-foo", "+bar", "--- a/b.ts", "+++ b/b.ts", "@@ -1,1 +1,1 @@", "-baz", "+qux"].join("\n");
+  assert.deepEqual(diffHunks(twoFiles), []);
+});

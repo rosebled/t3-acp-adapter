@@ -108,38 +108,57 @@ function fileChangePaths(item: T3TurnItem, cwd: string): string[] {
 
 /**
  * Splits a single-file unified diff into the before/after text of each hunk, so editors can
- * draw real diff cards. Returns [] when the text isn't a diff this understands.
+ * draw real diff cards. Line counts from each `@@` header decide where a hunk ends, so content
+ * lines that look like headers are read correctly. Returns [] for anything else, including
+ * diffs that span more than one file.
  */
 export function diffHunks(diff: string): Array<{ oldText: string; newText: string }> {
   const hunks: Array<{ oldText: string; newText: string }> = [];
-  let current: { old: string[]; new: string[] } | undefined;
-  const flush = () => {
-    if (current !== undefined && (current.old.length > 0 || current.new.length > 0)) {
-      hunks.push({ oldText: current.old.join("\n"), newText: current.new.join("\n") });
-    }
-    current = undefined;
-  };
-  for (const line of diff.split(/\r?\n/)) {
-    if (line.startsWith("@@")) {
-      flush();
-      current = { old: [], new: [] };
-    } else if (current === undefined || line.startsWith("\\")) {
+  const lines = diff.split(/\r?\n/);
+  let headers = 0;
+  let index = 0;
+  while (index < lines.length) {
+    const line = lines[index]!;
+    const header = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(line);
+    if (header === null) {
+      if (line.startsWith("--- ")) {
+        headers++;
+        if (headers > 1) return [];
+      } else if (line.length > 0 && !line.startsWith("+++ ") && !line.startsWith("diff ") && !line.startsWith("index ") && !line.startsWith("\\")) {
+        return [];
+      }
+      index++;
       continue;
-    } else if (line.startsWith("+")) {
-      current.new.push(line.slice(1));
-    } else if (line.startsWith("-")) {
-      current.old.push(line.slice(1));
-    } else if (line.startsWith(" ")) {
-      current.old.push(line.slice(1));
-      current.new.push(line.slice(1));
-    } else if (line.length > 0) {
-      // Next file's header or something unexpected: stop rather than guess.
-      flush();
-      if (line.startsWith("diff ") || line.startsWith("---") || line.startsWith("+++")) continue;
-      return [];
     }
+    let oldLeft = header[1] === undefined ? 1 : Number(header[1]);
+    let newLeft = header[2] === undefined ? 1 : Number(header[2]);
+    const oldLines: string[] = [];
+    const newLines: string[] = [];
+    index++;
+    while (index < lines.length && (oldLeft > 0 || newLeft > 0)) {
+      const content = lines[index]!;
+      index++;
+      if (content.startsWith("\\")) continue;
+      const marker = content[0];
+      const text = content.slice(1);
+      if (marker === "+" && newLeft > 0) {
+        newLines.push(text);
+        newLeft--;
+      } else if (marker === "-" && oldLeft > 0) {
+        oldLines.push(text);
+        oldLeft--;
+      } else if ((marker === " " || content === "") && oldLeft > 0 && newLeft > 0) {
+        oldLines.push(text);
+        newLines.push(text);
+        oldLeft--;
+        newLeft--;
+      } else {
+        return [];
+      }
+    }
+    if (oldLeft > 0 || newLeft > 0) return [];
+    if (oldLines.length > 0 || newLines.length > 0) hunks.push({ oldText: oldLines.join("\n"), newText: newLines.join("\n") });
   }
-  flush();
   return hunks;
 }
 

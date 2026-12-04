@@ -176,6 +176,10 @@ export class T3Client {
     });
   }
 
+  async cancelQueuedRun(threadId: string, runId: string): Promise<void> {
+    await this.dispatch({ type: "queued-run.cancel", commandId: randomUUID(), threadId, runId });
+  }
+
   async stopThread(threadId: string, reason = "Cancelled from the editor"): Promise<void> {
     await this.dispatch({
       type: "thread.stop",

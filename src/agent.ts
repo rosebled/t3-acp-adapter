@@ -28,6 +28,8 @@ interface ApprovalState {
 interface ActivePrompt {
   readonly messageId: string;
   runId: string | undefined;
+  runStatus: string | undefined;
+  dispatched: boolean;
   cancelRequested: boolean;
   cancelFallback: NodeJS.Timeout | undefined;
   failureMessage: string | undefined;
@@ -59,6 +61,8 @@ function createActivePrompt(messageId: string): ActivePrompt {
   return {
     messageId,
     runId: undefined,
+    runStatus: undefined,
+    dispatched: false,
     cancelRequested: false,
     cancelFallback: undefined,
     failureMessage: undefined,
@@ -279,6 +283,7 @@ export class T3AcpAgent {
       }
       if (active.outcome === undefined) {
         await this.client.dispatchMessage(session.threadId, text, { messageId: active.messageId, queue });
+        active.dispatched = true;
         debug(`dispatched ${active.messageId} (${queue ? "queued" : "starting"})`);
       }
       const outcome = await active.outcomePromise;
@@ -314,13 +319,13 @@ export class T3AcpAgent {
         if (isObject(projection)) {
           const runs = Array.isArray(projection.runs) ? projection.runs : [];
           const hasActiveRun = runs.some((run) => isObject(run) && isActiveRunStatus(run.status));
+          onSnapshot(hasActiveRun);
           for (const run of runs) {
             if (!isObject(run)) continue;
             if (run.userMessageId === active.messageId && typeof run.id === "string") {
-              active.runId = run.id;
+              this.learnRun(session, active, run.id, run.status, context);
             }
           }
-          onSnapshot(hasActiveRun);
           active.snapshotSeen = true;
           active.snapshotResolve?.();
         }
@@ -352,9 +357,8 @@ export class T3AcpAgent {
     switch (type) {
       case "message.updated": {
         if (!isObject(payload)) return;
-        if (payload.id === active.messageId && active.runId === undefined && typeof payload.runId === "string") {
-          active.runId = payload.runId;
-          this.replayEarly(session, active, context);
+        if (payload.id === active.messageId && typeof payload.runId === "string") {
+          this.learnRun(session, active, payload.runId, undefined, context);
         }
         if (
           payload.role === "assistant" &&
@@ -373,19 +377,7 @@ export class T3AcpAgent {
         const runId = typeof payload.id === "string" ? payload.id : undefined;
         const isOurs = payload.userMessageId === active.messageId || (active.runId !== undefined && runId === active.runId);
         if (!isOurs) return;
-        const learned = active.runId === undefined && runId !== undefined;
-        if (runId !== undefined) active.runId = runId;
-        const outcome = terminalOutcome(payload.status);
-        if (learned && runId !== undefined) {
-          if (active.cancelRequested) {
-            // Cancel arrived before T3 reported the run: interrupt it now that it has an id.
-            if (active.cancelFallback !== undefined) clearTimeout(active.cancelFallback);
-            active.cancelFallback = undefined;
-            if (outcome === undefined) this.interrupt(session, runId);
-          }
-          this.replayEarly(session, active, context);
-        }
-        if (outcome !== undefined) this.finish(session, active, outcome);
+        if (runId !== undefined) this.learnRun(session, active, runId, payload.status, context);
         return;
       }
       case "turn-item.updated":
@@ -405,6 +397,7 @@ export class T3AcpAgent {
         if (payload.status !== "pending") {
           const approval = active.approvals.get(payload.id);
           if (approval !== undefined) approval.resolved = true;
+          else active.approvals.set(payload.id, { requested: false, resolved: true });
         }
         return;
       }
@@ -445,17 +438,56 @@ export class T3AcpAgent {
     this.finish(session, active, "failed");
   }
 
-  private interrupt(session: SessionState, runId: string): void {
-    void this.client.interruptRun(session.threadId, runId).catch((error: unknown) => {
-      warn(`could not interrupt the T3 run: ${describeError(error)}`);
-    });
+  /** Every way T3 can reveal this prompt's run (snapshot, message, run events) goes through here. */
+  private learnRun(
+    session: SessionState,
+    active: ActivePrompt,
+    runId: string,
+    status: unknown,
+    context: acp.AgentRequestContext<acp.PromptRequest>,
+  ): void {
+    if (active.runId !== undefined && active.runId !== runId) return;
+    const learned = active.runId === undefined;
+    active.runId = runId;
+    if (typeof status === "string") active.runStatus = status;
+    const outcome = terminalOutcome(status);
+    if (learned) {
+      if (active.cancelRequested) {
+        // Cancel arrived before T3 reported the run: cancel it now that it has an id.
+        if (active.cancelFallback !== undefined) clearTimeout(active.cancelFallback);
+        active.cancelFallback = undefined;
+        if (outcome === undefined) this.cancelRun(session, active);
+      }
+      this.replayEarly(session, active, context);
+    }
+    if (outcome !== undefined) this.finish(session, active, outcome);
+  }
+
+  /** Queued runs need `queued-run.cancel`; T3 rejects `run.interrupt` until a run has started. */
+  private cancelRun(session: SessionState, active: ActivePrompt, attempt = 0): void {
+    const runId = active.runId;
+    if (runId === undefined || active.outcome !== undefined) return;
+    const queued = active.runStatus === "queued";
+    const primary = queued ? this.client.cancelQueuedRun(session.threadId, runId) : this.client.interruptRun(session.threadId, runId);
+    void primary
+      .catch(() => (queued ? this.client.interruptRun(session.threadId, runId) : this.client.cancelQueuedRun(session.threadId, runId)))
+      .catch((error: unknown) => {
+        // A run still preparing accepts neither; retry briefly until it starts or ends.
+        if (attempt >= 5 || active.outcome !== undefined) {
+          warn(`could not cancel the T3 run: ${describeError(error)}`);
+          return;
+        }
+        const timer = setTimeout(() => this.cancelRun(session, active, attempt + 1), 1_000);
+        timer.unref();
+      });
   }
 
   /** Subscriptions omit edit text and command output; fetch the full item once it settles. */
   private fetchFullItem(session: SessionState, active: ActivePrompt, item: T3TurnItem): void {
     const wanted =
       (item.type === "file_change" && item.oldStr === undefined) ||
-      (item.type === "command_execution" && (item as { outputOmitted?: unknown }).outputOmitted === true);
+      ((item.type === "command_execution" || item.type === "dynamic_tool") &&
+        (item as { outputOmitted?: unknown }).outputOmitted === true);
     if (!wanted || typeof item.id !== "string") return;
     if (item.status !== "completed" && item.status !== "failed") return;
     const key = `${item.id}:${item.status}`;
@@ -633,22 +665,28 @@ export class T3AcpAgent {
     };
     // The tool_call notification must reach the editor before a prompt that refers to it.
     void active.notifications
-      .then(() => context.client.request(acp.methods.client.session.requestPermission, { sessionId: session.sessionId, toolCall, options }))
+      .then(() => {
+        // Answered elsewhere, or the prompt ended, while earlier updates were being sent.
+        if (state?.resolved === true || active.outcome !== undefined) return undefined;
+        return context.client.request(acp.methods.client.session.requestPermission, { sessionId: session.sessionId, toolCall, options });
+      })
       .then(async (response) => {
-        if (state?.resolved === true) return;
+        if (response === undefined || state?.resolved === true) return;
         if (response.outcome.outcome === "cancelled") {
           await this.respondToApproval(session, active, requestId, "cancel");
           return;
         }
         const decision = decisionByOptionId.get(response.outcome.optionId);
         if (decision === undefined) {
-          warn(`the editor selected an unknown permission option ${response.outcome.optionId}`);
+          warn(`the editor selected an unknown permission option ${response.outcome.optionId}; declining`);
+          await this.respondToApproval(session, active, requestId, "decline");
           return;
         }
         await this.respondToApproval(session, active, requestId, decision);
       })
       .catch(async (error: unknown) => {
         warn(`permission prompt failed: ${describeError(error)}`);
+        if (active.outcome !== undefined) return;
         // Otherwise the T3 run would wait on this approval forever.
         await this.respondToApproval(session, active, requestId, "decline");
       });
@@ -713,10 +751,11 @@ export class T3AcpAgent {
     if (session === undefined || active === undefined) return;
     active.cancelRequested = true;
     if (active.runId !== undefined) {
-      this.interrupt(session, active.runId);
+      this.cancelRun(session, active);
       return;
     }
-    if (active.cancelFallback !== undefined) return;
+    // Not dispatched yet: prompt() sees cancelRequested and ends without sending anything.
+    if (!active.dispatched || active.cancelFallback !== undefined) return;
     const timer = setTimeout(() => {
       if (active.runId !== undefined || active.outcome !== undefined) return;
       void this.client.stopThread(session.threadId).catch((error: unknown) => {
