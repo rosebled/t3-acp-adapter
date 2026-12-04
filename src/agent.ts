@@ -6,7 +6,7 @@ import * as acp from "@agentclientprotocol/sdk";
 
 import { debug, describeError, info, warn } from "./log.js";
 import { ServerAuth } from "./t3/auth.js";
-import { T3Client, canonicalPath, findProjectForCwd, isActiveRunStatus, type ModelSelection, type T3Project } from "./t3/client.js";
+import { T3Client, canonicalPath, findProjectForCwd, isActiveRunStatus, type ModelSelection, type T3Project, type T3Settings } from "./t3/client.js";
 import {
   DeltaTracker,
   approvalOptions,
@@ -292,7 +292,7 @@ export class T3AcpAgent {
 
   private async resolveModelSelection(
     project: T3Project,
-    settings: { defaultModelSelection?: ModelSelection | null; fallbackModelSelection?: ModelSelection | null },
+    settings: T3Settings,
   ): Promise<ModelSelection> {
     const provider = this.options.provider;
     const model = this.options.model;
@@ -302,7 +302,13 @@ export class T3AcpAgent {
       }
       return { instanceId: provider, model };
     }
-    const candidates = [project.defaultModelSelection, settings.defaultModelSelection, settings.fallbackModelSelection];
+    // Newer T3 keeps the project's default in settings.projectSettingsOverrides; older T3 keeps it on the project.
+    const candidates = [
+      settings.projectSettingsOverrides?.[project.id]?.defaultModelSelection,
+      project.defaultModelSelection,
+      settings.defaultModelSelection,
+      settings.fallbackModelSelection,
+    ];
     for (const candidate of candidates) {
       const selection = modelSelectionFrom(candidate);
       if (selection !== undefined) return selection;

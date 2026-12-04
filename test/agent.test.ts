@@ -34,12 +34,18 @@ class FakeT3 {
   dropBeforeSnapshot = 0;
   holdSnapshot = false;
   onDispatch: (messageId: string, queue: boolean) => void = () => {};
+  projectDefault: Record<string, unknown> | null = null;
+  settings: Record<string, unknown> = { defaultModelSelection: { instanceId: "claudeAgent", model: "test-model" } };
+  readonly created: Array<Record<string, unknown>> = [];
 
   api(): T3Api {
     return {
-      projects: async () => [{ id: "project-1", title: "Project", workspaceRoot: this.workspace }],
-      settings: async () => ({ defaultModelSelection: { instanceId: "claudeAgent", model: "test-model" } }),
-      createThread: async () => {
+      projects: async () => [
+        { id: "project-1", title: "Project", workspaceRoot: this.workspace, defaultModelSelection: this.projectDefault },
+      ],
+      settings: async () => this.settings,
+      createThread: async (input: Record<string, unknown>) => {
+        this.created.push(input);
         await this.createThreadGate;
         return THREAD;
       },
@@ -581,4 +587,33 @@ test("a cancel pending when a reconnect snapshot shows the run already finished 
   }
   assert.equal(interrupts, 0);
   assert.deepEqual(fake.cancelledQueued, []);
+});
+
+test("a new session uses the project's default model from T3's project settings", async () => {
+  const fake = new FakeT3();
+  fake.projectDefault = { instanceId: "old", model: "old-model" };
+  fake.settings = {
+    projectSettingsOverrides: { "project-1": { defaultModelSelection: { instanceId: "claudeAgentExtra", model: "claude-opus-5-5" } } },
+    defaultModelSelection: { instanceId: "claudeAgent", model: "claude-opus-5-5" },
+  };
+  await withAgent(fake, async (context) => {
+    await newSession(context, fake);
+    assert.deepEqual(fake.created[0]?.modelSelection, { instanceId: "claudeAgentExtra", model: "claude-opus-5-5" });
+  });
+});
+
+test("a new session falls back to the project record, then T3's global default", async () => {
+  const onRecord = new FakeT3();
+  onRecord.projectDefault = { instanceId: "codex", model: "gpt-test" };
+  onRecord.settings = { projectSettingsOverrides: { other: { defaultModelSelection: { instanceId: "x", model: "y" } } }, defaultModelSelection: { instanceId: "claudeAgent", model: "m" } };
+  await withAgent(onRecord, async (context) => {
+    await newSession(context, onRecord);
+    assert.deepEqual(onRecord.created[0]?.modelSelection, { instanceId: "codex", model: "gpt-test" });
+  });
+  const global = new FakeT3();
+  global.settings = { projectSettingsOverrides: null, defaultModelSelection: { instanceId: "claudeAgent", model: "m" } };
+  await withAgent(global, async (context) => {
+    await newSession(context, global);
+    assert.deepEqual(global.created[0]?.modelSelection, { instanceId: "claudeAgent", model: "m" });
+  });
 });
