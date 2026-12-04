@@ -43,4 +43,4 @@ T3 is an ACP client for many agents, but it can't act as an ACP agent itself, an
 
 ## License
 
-This project is licensed under the MIT License - see the [LICENSE](https://github.com/rosebled/t3-acp/blob/main/LICENSE) file for details
+This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details
