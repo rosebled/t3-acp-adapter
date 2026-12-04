@@ -1,0 +1,31 @@
+# t3-acp
+
+Use [T3 Code](https://github.com/pingdotgg/t3code) threads from any editor that supports the [Agent Client Protocol](https://agentclientprotocol.com) (ACP), such as Zed or [Lathe](https://github.com/paterschris/lathe).
+
+`t3-acp` is a small adapter that the editor starts as an ACP agent. It forwards prompts, replies, tool calls and permission prompts between the editor's agent panel and your local T3 server, so the same thread stays live in T3's web and mobile apps.
+
+> **Status:** early work in progress. Nothing usable yet.
+
+## Planned
+
+- New editor sessions create T3 threads in the project matching the editor's folder.
+- Streaming replies, thinking and tool calls; permission prompts both ways; cancel.
+- List and resume existing T3 threads, including ones started from your phone.
+- Provider, model and effort exposed as ACP config options; slash commands and plans.
+- T3 delegate threads shown as nested subagents.
+- Rewinding to an earlier message mapped to T3's checkpoint rollback.
+- Edit diffs sent as ACP diff content, so an editor can offer accept/reject review of T3's edits.
+
+## Setup (planned)
+
+```json
+"agent_servers": {
+  "T3": { "type": "custom", "command": "t3-acp", "args": [] }
+}
+```
+
+The adapter signs in to the T3 server on `127.0.0.1:3773` with a pairing credential from the `t3` CLI.
+
+## Why
+
+T3 is an ACP client for many agents, but it can't act as an ACP agent itself, and adding that to T3 isn't planned ([pingdotgg/t3code#39555](https://github.com/pingdotgg/t3code/issues/39555)).
