@@ -12,8 +12,8 @@ import * as acp from "@agentclientprotocol/sdk";
 import { ServerAuth } from "../src/t3/auth.js";
 import { T3Client } from "../src/t3/client.js";
 
-const cwd = process.env.T3_ACP_SMOKE_CWD ?? process.cwd();
-const prompt = process.env.T3_ACP_SMOKE_PROMPT ?? "Reply with just the word pong. Do not use any tools.";
+const cwd = process.env.T3_ACP_ADAPTER_SMOKE_CWD ?? process.cwd();
+const prompt = process.env.T3_ACP_ADAPTER_SMOKE_PROMPT ?? "Reply with just the word pong. Do not use any tools.";
 
 function write(line: string): void {
   process.stdout.write(`${line}\n`);
@@ -67,7 +67,7 @@ async function main(): Promise<void> {
     }),
   );
 
-  const app = acp.client({ name: "t3-acp-smoke" });
+  const app = acp.client({ name: "t3-acp-adapter-smoke" });
   const chunks: string[] = [];
   const tools = new Map<string, string>();
 
@@ -123,7 +123,7 @@ async function main(): Promise<void> {
       threadId = session.sessionId;
       write(`session/new: ${session.sessionId}`);
 
-      const cancelAfter = Number(process.env.T3_ACP_SMOKE_CANCEL_AFTER_MS ?? "");
+      const cancelAfter = Number(process.env.T3_ACP_ADAPTER_SMOKE_CANCEL_AFTER_MS ?? "");
       const started = Date.now();
       if (cancelAfter > 0) {
         setTimeout(() => {

@@ -49,18 +49,18 @@ function parseArgs(argv: ReadonlyArray<string>): Args {
         args.version = true;
         break;
       default:
-        if (arg.startsWith("-")) process.stderr.write(`[t3-acp] ignoring unknown argument ${arg}\n`);
+        if (arg.startsWith("-")) process.stderr.write(`[t3-acp-adapter] ignoring unknown argument ${arg}\n`);
     }
   }
   return args;
 }
 
 function usage(): string {
-  return `t3-acp ${VERSION}
+  return `t3-acp-adapter ${VERSION}
 
 An ACP agent that drives T3 Code threads. Editors such as Zed start it over stdio.
 
-Usage: t3-acp [options]
+Usage: t3-acp-adapter [options]
 
 Options:
   --provider <instanceId>  T3 provider instance for new threads (with --model)
@@ -71,9 +71,9 @@ Options:
   -v, --version            Show the version
 
 Environment:
-  T3_ACP_SERVER_URL        Same as --server
-  T3_ACP_CLI               Same as --cli
-  T3_ACP_DEBUG=1           Verbose logs on stderr
+  T3_ACP_ADAPTER_SERVER_URL        Same as --server
+  T3_ACP_ADAPTER_CLI               Same as --cli
+  T3_ACP_ADAPTER_DEBUG=1           Verbose logs on stderr
 `;
 }
 
@@ -126,13 +126,13 @@ async function main(): Promise<void> {
     info(`unhandled rejection: ${describeError(error)}`);
   });
 
-  info(`t3-acp ${VERSION} ready`);
+  info(`t3-acp-adapter ${VERSION} ready`);
   await connection.closed;
   // The editor closed stdin; the open T3 socket would otherwise keep the process alive.
   agent.close();
 }
 
 void main().then(() => process.exit(0), (error: unknown) => {
-  process.stderr.write(`[t3-acp] fatal: ${describeError(error)}\n`);
+  process.stderr.write(`[t3-acp-adapter] fatal: ${describeError(error)}\n`);
   process.exit(1);
 });

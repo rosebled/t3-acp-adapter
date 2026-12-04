@@ -1,9 +1,9 @@
 /** stderr-only logging: stdout carries the ACP JSON-RPC channel. */
 
-const debugEnabled = process.env.T3_ACP_DEBUG === "1";
+const debugEnabled = process.env.T3_ACP_ADAPTER_DEBUG === "1";
 
 function write(line: string): void {
-  process.stderr.write(`[t3-acp] ${line}\n`);
+  process.stderr.write(`[t3-acp-adapter] ${line}\n`);
 }
 
 export function info(message: string): void {

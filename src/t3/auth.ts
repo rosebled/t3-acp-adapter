@@ -29,13 +29,13 @@ export class AuthError extends Error {
 export interface ServerAuthOptions {
   readonly serverUrl?: string;
   readonly cliPath?: string;
-  /** Defaults to `~/.config/t3-acp/credentials.json`. */
+  /** Defaults to `~/.config/t3-acp-adapter/credentials.json`. */
   readonly credentialsPath?: string;
 }
 
 export function resolveCliPath(explicit?: string): string {
   if (explicit !== undefined && explicit.length > 0) return explicit;
-  const fromEnv = process.env.T3_ACP_CLI;
+  const fromEnv = process.env.T3_ACP_ADAPTER_CLI;
   if (fromEnv !== undefined && fromEnv.length > 0) return fromEnv;
   const home = path.join(os.homedir(), ".t3", "bin", "t3");
   return existsSync(home) ? home : "t3";
@@ -44,7 +44,7 @@ export function resolveCliPath(explicit?: string): string {
 export function resolveCredentialsPath(): string {
   const configHome = process.env.XDG_CONFIG_HOME;
   const base = configHome !== undefined && configHome.length > 0 ? configHome : path.join(os.homedir(), ".config");
-  return path.join(base, "t3-acp", "credentials.json");
+  return path.join(base, "t3-acp-adapter", "credentials.json");
 }
 
 function normalizeServerUrl(url: string): string {
@@ -101,7 +101,7 @@ export class ServerAuth {
   private loading: Promise<void> | undefined;
 
   constructor(options: ServerAuthOptions = {}) {
-    this.serverUrl = normalizeServerUrl(options.serverUrl ?? process.env.T3_ACP_SERVER_URL ?? DEFAULT_SERVER_URL);
+    this.serverUrl = normalizeServerUrl(options.serverUrl ?? process.env.T3_ACP_ADAPTER_SERVER_URL ?? DEFAULT_SERVER_URL);
     this.cliPath = resolveCliPath(options.cliPath);
     this.credentialsPath = options.credentialsPath ?? resolveCredentialsPath();
   }
@@ -221,7 +221,7 @@ export class ServerAuth {
       "--ttl",
       "5m",
       "--label",
-      "T3 ACP",
+      "T3 ACP Adapter",
       ...PAIRING_SCOPES.flatMap((scope) => ["--scope", scope]),
     ];
     let stdout: string;
@@ -243,7 +243,7 @@ export class ServerAuth {
       subject_token: credential,
       subject_token_type: "urn:t3:params:oauth:token-type:environment-bootstrap",
       requested_token_type: "urn:t3:params:oauth:token-type:access_token",
-      client_label: "T3 ACP",
+      client_label: "T3 ACP Adapter",
     });
     let response: Response;
     try {

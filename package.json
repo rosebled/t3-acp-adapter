@@ -1,11 +1,11 @@
 {
-  "name": "t3-acp",
+  "name": "t3-acp-adapter",
   "version": "0.1.0",
   "description": "Drive T3 Code threads from any editor that speaks the Agent Client Protocol",
   "type": "module",
   "license": "MIT",
   "bin": {
-    "t3-acp": "dist/src/main.js"
+    "t3-acp-adapter": "dist/src/main.js"
   },
   "main": "dist/src/main.js",
   "files": [

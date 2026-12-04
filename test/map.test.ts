@@ -175,7 +175,7 @@ test("finds the deepest project containing the folder", () => {
   const projects = [
     { id: "parent", title: "Projects", workspaceRoot: "/Users/me/Projects" },
     { id: "exact", title: "zed", workspaceRoot: "/Users/me/Projects/zed" },
-    { id: "other", title: "other", workspaceRoot: "/Users/me/Projects/t3-acp" },
+    { id: "other", title: "other", workspaceRoot: "/Users/me/Projects/t3-acp-adapter" },
   ];
   assert.equal(findProjectForCwd(projects, "/Users/me/Projects/zed")?.id, "exact");
   assert.equal(findProjectForCwd(projects, "/Users/me/Projects/zed/crates/gpui")?.id, "exact");

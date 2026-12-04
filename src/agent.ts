@@ -146,7 +146,7 @@ export class T3AcpAgent {
   }
 
   app(): acp.AgentApp {
-    const app = acp.agent({ name: "t3-acp" });
+    const app = acp.agent({ name: "t3-acp-adapter" });
     app.onRequest(acp.methods.agent.initialize, (context) => this.initialize(context.params));
     app.onRequest(acp.methods.agent.session.new, (context) => this.newSession(context.params));
     app.onRequest(acp.methods.agent.session.prompt, (context) => this.prompt(context.params, context));
@@ -160,7 +160,7 @@ export class T3AcpAgent {
       agentCapabilities: {
         promptCapabilities: { image: false, audio: false, embeddedContext: false },
       },
-      agentInfo: { name: "t3-acp", version: "0.1.0" },
+      agentInfo: { name: "t3-acp-adapter", version: "0.1.0" },
     };
   }
 
@@ -231,7 +231,7 @@ export class T3AcpAgent {
     }
     throw new acp.RequestError(
       -32602,
-      "T3 has no default model for this project. Start a thread in T3 Code once to choose one, or run t3-acp with --provider and --model.",
+      "T3 has no default model for this project. Start a thread in T3 Code once to choose one, or run t3-acp-adapter with --provider and --model.",
     );
   }
 
