@@ -156,6 +156,8 @@ interface SessionState {
   configQueue: Promise<unknown>;
   /** While a menu change is being applied, T3's events update `applied` but not the menus. */
   applyingConfig: boolean;
+  /** When the session was opened, to tell the editor's replayed choices from the user's. */
+  openedAt: number;
   /** Connection-scoped, so updates can reach the editor between prompts too. */
   readonly client: acp.AgentContext;
   active: TurnView | undefined;
@@ -187,7 +189,15 @@ export interface AgentOptions {
   readonly cliPath?: string;
   /** How long a prompt survives a lost T3 connection before failing. */
   readonly reconnectGraceMs?: number;
+  /**
+   * Menu choices arriving this soon after a session opens, before any was made, are taken as the
+   * editor replaying remembered choices (Lathe and Zed save every pick) and ignored, so a new
+   * session starts on T3's project defaults. 0 turns this off.
+   */
+  readonly ignoreReplayedChoicesMs?: number;
 }
+
+const DEFAULT_IGNORE_REPLAYED_CHOICES_MS = 1_500;
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
@@ -259,6 +269,7 @@ export class T3AcpAgent {
   private readonly client: T3Api;
   private readonly sessions = new Map<string, SessionState>();
   private readonly reconnectGraceMs: number;
+  private readonly ignoreReplayedChoicesMs: number;
   private closed = false;
 
   constructor(private readonly options: AgentOptions = {}, client?: T3Api) {
@@ -268,6 +279,7 @@ export class T3AcpAgent {
         new ServerAuth({ ...(options.serverUrl === undefined ? {} : { serverUrl: options.serverUrl }), ...(options.cliPath === undefined ? {} : { cliPath: options.cliPath }) }),
       );
     this.reconnectGraceMs = options.reconnectGraceMs ?? DEFAULT_RECONNECT_GRACE_MS;
+    this.ignoreReplayedChoicesMs = options.ignoreReplayedChoicesMs ?? DEFAULT_IGNORE_REPLAYED_CHOICES_MS;
   }
 
   app(): acp.AgentApp {
@@ -331,6 +343,7 @@ export class T3AcpAgent {
       applied: undefined,
       configQueue: Promise.resolve(),
       applyingConfig: false,
+      openedAt: 0,
       client,
       active: undefined,
       mirrors: new Map(),
@@ -353,6 +366,7 @@ export class T3AcpAgent {
     if (this.closed) throw new acp.RequestError(-32603, "The adapter is shutting down.");
     this.sessions.set(sessionId, session);
     info(`session ${sessionId} uses project "${project.title}" (${project.id})`);
+    session.openedAt = Date.now();
     return { sessionId, configOptions: this.configOptions(session) };
   }
 
@@ -382,6 +396,11 @@ export class T3AcpAgent {
   }
 
   private async applyConfigOption(session: SessionState, params: acp.SetSessionConfigOptionRequest): Promise<acp.SetSessionConfigOptionResponse> {
+    if (!session.configChosen && Date.now() - session.openedAt < this.ignoreReplayedChoicesMs) {
+      // Too soon for a person to have opened a menu: the editor is replaying saved choices.
+      debug(`ignored replayed choice ${params.configId}=${String(params.value)}`);
+      return { configOptions: this.configOptions(session) };
+    }
     if (typeof params.value !== "string") throw new acp.RequestError(-32602, `${params.configId} takes a choice, not a switch.`);
     let selection = session.selection;
     // A mode the editor asked for, or undefined to keep the thread's mode (made valid for the model).
@@ -410,13 +429,15 @@ export class T3AcpAgent {
       if (session.creatingThread !== undefined) await session.creatingThread.catch(() => undefined);
       await this.applyToThread(session, selection, requestedMode);
     } catch (error) {
-      // Show what the thread really runs with, including any part of the change T3 accepted.
-      this.showApplied(session);
+      // The editor still shows its menus from before this request, which may differ from the
+      // optimistic state here, so it is always told what the thread really runs with, then the error.
+      this.showApplied(session, "always");
+      await session.notifications;
       throw new acp.RequestError(-32603, `T3 did not accept the change: ${describeError(error)}`);
     } finally {
       session.applyingConfig = false;
     }
-    this.showApplied(session, false);
+    this.showApplied(session, "never");
     return { configOptions: this.configOptions(session) };
   }
 
@@ -438,14 +459,16 @@ export class T3AcpAgent {
     }
   }
 
-  /** Makes the menus match the thread's known state, telling the editor when they change. */
-  private showApplied(session: SessionState, notify = true): void {
+  /** Makes the menus match the thread's known state, telling the editor when they change (or always). */
+  private showApplied(session: SessionState, notify: "changed" | "always" | "never" = "changed"): void {
     const applied = session.applied;
     if (applied === undefined) return;
-    if (sameSelection(applied.selection, session.selection) && applied.runtimeMode === session.runtimeMode) return;
+    const changed = !sameSelection(applied.selection, session.selection) || applied.runtimeMode !== session.runtimeMode;
     session.selection = applied.selection;
     session.runtimeMode = applied.runtimeMode;
-    if (notify) this.notifyUpdate(session, { sessionUpdate: "config_option_update", configOptions: this.configOptions(session) });
+    if (notify === "always" || (notify === "changed" && changed)) {
+      this.notifyUpdate(session, { sessionUpdate: "config_option_update", configOptions: this.configOptions(session) });
+    }
   }
 
   /** Keeps the editor's menus in step when the thread's model or mode changes in T3 itself. */

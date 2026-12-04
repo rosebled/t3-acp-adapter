@@ -141,9 +141,9 @@ interface Editor {
 async function withAgent(
   fake: FakeT3,
   body: (context: acp.ClientContext, editor: Editor, agent: T3AcpAgent) => Promise<void>,
-  options: { reconnectGraceMs?: number } = {},
+  options: { reconnectGraceMs?: number; ignoreReplayedChoicesMs?: number } = {},
 ): Promise<void> {
-  const agent = new T3AcpAgent(options, fake.api());
+  const agent = new T3AcpAgent({ ignoreReplayedChoicesMs: 0, ...options }, fake.api());
   const editor: Editor = {
     updates: [],
     permissionRequests: [],
@@ -1172,7 +1172,7 @@ test("after a partly accepted change the editor is told what the thread runs wit
       if (command.type === "mode") throw new Error("mode rejected");
     };
     await assert.rejects(setOption(context, sessionId, "model", "opencode::opencode-go/flash"), /mode rejected/);
-    await waitFor(() => editor.updates.some((update) => update.sessionUpdate === "config_option_update"));
+    // Delivered before the error, so no waiting.
     const update = editor.updates.filter((candidate) => candidate.sessionUpdate === "config_option_update").at(-1) as acp.ConfigOptionUpdate;
     assert.equal(option(update.configOptions, "model")?.currentValue, "opencode::opencode-go/flash");
   });
@@ -1207,4 +1207,52 @@ test("a model change keeps an approval mode changed in T3 meanwhile", async () =
     assert.deepEqual(fake.threadCommands.map((command) => command.type), ["model"], "no mode command");
     assert.equal(option(response.configOptions, "mode")?.currentValue, "full-access");
   });
+});
+
+test("when T3 applied a change but its reply failed, the editor is still told", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context, editor) => {
+    const sessionId = await menuSession(fake, context);
+    fake.onThreadCommand = async (command) => {
+      fake.emit({ type: "thread.model-selection-updated", payload: { id: THREAD, modelSelection: command.modelSelection, runtimeMode: "auto" } });
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      throw new Error("connection dropped before the reply");
+    };
+    await assert.rejects(setOption(context, sessionId, "model", "claudeAgent::sonnet"), /connection dropped/);
+    const update = editor.updates.filter((candidate) => candidate.sessionUpdate === "config_option_update").at(-1) as acp.ConfigOptionUpdate | undefined;
+    assert.equal(option(update?.configOptions, "model")?.currentValue, "claudeAgent::sonnet");
+  });
+});
+
+test("choices the editor replays right after a session opens are ignored", async () => {
+  const fake = new FakeT3();
+  await withAgent(
+    fake,
+    async (context) => {
+      const sessionId = await menuSession(fake, context, false);
+      const replayed = await setOption(context, sessionId, "model", "claudeAgent::sonnet");
+      assert.equal(option(replayed.configOptions, "model")?.currentValue, "claudeAgent::opus", "the project default stays");
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      const picked = await setOption(context, sessionId, "model", "claudeAgent::sonnet");
+      assert.equal(option(picked.configOptions, "model")?.currentValue, "claudeAgent::sonnet", "a later pick applies");
+      await startThread(context, fake, sessionId);
+      assert.deepEqual(fake.created[0]?.modelSelection, { instanceId: "claudeAgent", model: "sonnet" });
+    },
+    { ignoreReplayedChoicesMs: 200 },
+  );
+});
+
+test("an unchanged session still follows T3's defaults after a replay was ignored", async () => {
+  const fake = new FakeT3();
+  await withAgent(
+    fake,
+    async (context) => {
+      const sessionId = await menuSession(fake, context, false);
+      await setOption(context, sessionId, "effort", "high");
+      fake.settings = { defaultModelSelection: { instanceId: "claudeAgentExtra", model: "opus" } };
+      await startThread(context, fake, sessionId);
+      assert.deepEqual(fake.created[0]?.modelSelection, { instanceId: "claudeAgentExtra", model: "opus" });
+    },
+    { ignoreReplayedChoicesMs: 1_000 },
+  );
 });

@@ -11,12 +11,13 @@ interface Args {
   model?: string;
   serverUrl?: string;
   cliPath?: string;
+  keepEditorChoices: boolean;
   help: boolean;
   version: boolean;
 }
 
 function parseArgs(argv: ReadonlyArray<string>): Args {
-  const args: Args = { help: false, version: false };
+  const args: Args = { keepEditorChoices: false, help: false, version: false };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index]!;
     const [name, inline] = arg.startsWith("--") && arg.includes("=") ? [arg.slice(0, arg.indexOf("=")), arg.slice(arg.indexOf("=") + 1)] : [arg, undefined];
@@ -39,6 +40,9 @@ function parseArgs(argv: ReadonlyArray<string>): Args {
         break;
       case "--cli":
         args.cliPath = value();
+        break;
+      case "--keep-editor-choices":
+        args.keepEditorChoices = true;
         break;
       case "--help":
       case "-h":
@@ -67,6 +71,8 @@ Options:
   --model <id>             Model for new threads (with --provider)
   --server <url>           T3 server URL (default http://127.0.0.1:3773)
   --cli <path>             Path to the t3 CLI
+  --keep-editor-choices    Apply the model, approval and reasoning choices the editor
+                           remembers for new sessions (default: start on T3's project defaults)
   -h, --help               Show this help
   -v, --version            Show the version
 
@@ -93,6 +99,7 @@ async function main(): Promise<void> {
     ...(args.model === undefined ? {} : { model: args.model }),
     ...(args.serverUrl === undefined ? {} : { serverUrl: args.serverUrl }),
     ...(args.cliPath === undefined ? {} : { cliPath: args.cliPath }),
+    ...(args.keepEditorChoices ? { ignoreReplayedChoicesMs: 0 } : {}),
   });
 
   const stream = acp.ndJsonStream(
