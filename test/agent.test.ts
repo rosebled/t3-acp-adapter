@@ -707,3 +707,59 @@ test("opening a session still fails at once when T3 has no default model", async
     await assert.rejects(context.request(acp.methods.agent.session.new, { cwd: fake.workspace, mcpServers: [] }), /no default model/);
   });
 });
+
+test("a prompt after one cancelled during thread creation reuses the same thread", async () => {
+  const fake = new FakeT3();
+  let release: () => void = () => {};
+  fake.createThreadGate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await withAgent(fake, async (context) => {
+    const sessionId = await newSession(context, fake);
+    const first = prompt(context, sessionId, "first");
+    await waitFor(() => fake.created.length === 1);
+    await context.notify(acp.methods.agent.session.cancel, { sessionId });
+    assert.deepEqual(await first, { stopReason: "cancelled" });
+    runOnDispatch(fake, "run-2", () => fake.emit({ type: "run.updated", payload: { id: "run-2", status: "completed" } }));
+    const second = prompt(context, sessionId, "second");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    release();
+    assert.deepEqual(await second, { stopReason: "end_turn" });
+    assert.equal(fake.created.length, 1, "one thread");
+    assert.equal(fake.subscriptions.length, 1, "one subscription");
+  });
+});
+
+test("the earlier run's text goes into the waiting card from the moment the prompt is sent", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context, editor) => {
+    const sessionId = await newSession(context, fake);
+    await startThread(context, fake, sessionId);
+    fake.emit({ type: "run.created", payload: { id: "run-phone", status: "running" } });
+    fake.item("run-phone", { id: "story", type: "assistant_message", text: "One" });
+    await waitFor(() => editor.updates.length === 1);
+    fake.onDispatch = (id) => {
+      // Arrives during the dispatch round trip, before T3 reports the queued run.
+      fake.item("run-phone", { id: "story", type: "assistant_message", text: "One two" });
+      fake.item("run-phone", { id: "think", type: "reasoning", text: "hmm" });
+      fake.emit({ type: "run.created", payload: { id: "run-mine", userMessageId: id, status: "queued" } });
+    };
+    const finished = prompt(context, sessionId, "after");
+    await waitFor(() => fake.dispatched.length === 2);
+    fake.item("run-phone", { id: "story2", type: "assistant_message", text: "Three" });
+    fake.emit({ type: "run.updated", payload: { id: "run-phone", status: "completed" } });
+    fake.emit({ type: "run.updated", payload: { id: "run-mine", status: "running" } });
+    // A late item from the earlier run after this prompt started.
+    fake.item("run-phone", { id: "story2", type: "assistant_message", text: "Three four" });
+    fake.item("run-mine", { id: "reply", type: "assistant_message", text: "pong" });
+    fake.emit({ type: "run.updated", payload: { id: "run-mine", status: "completed" } });
+    await finished;
+
+    const chunks = editor.updates.filter((update) => update.sessionUpdate === "agent_message_chunk" || update.sessionUpdate === "agent_thought_chunk");
+    assert.deepEqual(chunks.map((update) => (update as { content: { text: string } }).content.text), ["One", "pong"]);
+    const contents = editor.updates
+      .filter((update) => update.sessionUpdate === "tool_call_update" && (update as acp.ToolCallUpdate).content !== undefined)
+      .map((update) => ((update as acp.ToolCallUpdate).content![0] as { content: { text: string } }).content.text);
+    assert.equal(contents.at(-1), " two\n\nThree four");
+  });
+});

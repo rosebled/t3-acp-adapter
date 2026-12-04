@@ -120,6 +120,8 @@ interface SessionState {
   readonly sessionId: string;
   /** Created on the first prompt, so a panel the user never types in leaves no empty T3 thread. */
   threadId: string | undefined;
+  /** The thread being created, shared so a prompt after a cancelled one cannot create a second thread. */
+  creatingThread: Promise<string> | undefined;
   readonly cwd: string;
   readonly project: T3Project;
   /** Connection-scoped, so updates can reach the editor between prompts too. */
@@ -287,6 +289,7 @@ export class T3AcpAgent {
     const session: SessionState = {
       sessionId,
       threadId: undefined,
+      creatingThread: undefined,
       cwd,
       project,
       client,
@@ -315,8 +318,15 @@ export class T3AcpAgent {
   }
 
   /** Creates the session's T3 thread with the project's current defaults and starts watching it. */
-  private async ensureThread(session: SessionState): Promise<string> {
-    if (session.threadId !== undefined) return session.threadId;
+  private ensureThread(session: SessionState): Promise<string> {
+    if (session.threadId !== undefined) return Promise.resolve(session.threadId);
+    session.creatingThread ??= this.createThreadFor(session).finally(() => {
+      session.creatingThread = undefined;
+    });
+    return session.creatingThread;
+  }
+
+  private async createThreadFor(session: SessionState): Promise<string> {
     const settings = await this.client.settings();
     const overrides = projectOverrides(session.project, settings);
     const modelSelection = await this.resolveModelSelection(overrides, settings);
@@ -454,13 +464,13 @@ export class T3AcpAgent {
       }
       if (active.outcome === undefined) {
         const queue = [...session.runs.values()].some((status) => isActiveRunStatus(status));
+        // Opened before dispatching: the editor already shows this prompt as its newest entry, so the
+        // earlier run's text must go into the card from now on, not after the dispatch round trip.
+        if (queue) this.openQueuedCard(session, active);
         // Set before awaiting, so a cancel during the dispatch call arms the stop fallback.
         active.dispatched = true;
         await this.client.dispatchMessage(threadOf(session), text, { messageId: active.messageId, queue });
         debug(`dispatched ${active.messageId} (${queue ? "queued" : "starting"})`);
-        if (queue && active.outcome === undefined && (active.runStatus === undefined || active.runStatus === "queued")) {
-          this.openQueuedCard(session, active);
-        }
       }
       const outcome = await active.outcomePromise;
       while (active.fetches.size > 0) await Promise.allSettled([...active.fetches]);
@@ -476,6 +486,7 @@ export class T3AcpAgent {
     } finally {
       // A prompt that ended by throwing (e.g. the dispatch failed) must stop any cancel retries too.
       if (active.outcome === undefined) active.outcome = "failed";
+      this.closeQueuedCard(session, active, "failed");
       if (active.cancelFallback !== undefined) clearTimeout(active.cancelFallback);
       if (session.lostTimer !== undefined) clearTimeout(session.lostTimer);
       session.lostTimer = undefined;
@@ -495,11 +506,14 @@ export class T3AcpAgent {
     });
   }
 
-  /** The editor prompt waiting behind a mirrored run, while its waiting card is open. */
+  /**
+   * The editor prompt that waited behind a mirrored run. Its card keeps taking that run's text after
+   * closing too, since late items would otherwise land in the prompt's own reply.
+   */
   private waitingPrompt(session: SessionState, view: TurnView): TurnView | undefined {
     if (!view.mirrored) return undefined;
     const active = session.active;
-    return active !== undefined && active.queuedCard === "open" ? active : undefined;
+    return active !== undefined && active.queuedCard !== undefined ? active : undefined;
   }
 
   private appendToQueuedCard(session: SessionState, active: TurnView, key: string, delta: string): void {
