@@ -150,7 +150,6 @@ async function withAgent(
 
 async function newSession(context: acp.ClientContext, fake: FakeT3): Promise<string> {
   const session = await context.request(acp.methods.agent.session.new, { cwd: fake.workspace, mcpServers: [] });
-  await waitFor(() => fake.subscriptions.length > 0);
   return session.sessionId;
 }
 
@@ -160,6 +159,14 @@ async function waitFor(condition: () => boolean, timeoutMs = 2_000): Promise<voi
     if (Date.now() - start > timeoutMs) throw new Error("timed out waiting for a condition");
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
+}
+
+/** Sends a first prompt that finishes at once, so the session's T3 thread exists and is watched. */
+async function startThread(context: acp.ClientContext, fake: FakeT3, sessionId: string): Promise<void> {
+  const saved = fake.onDispatch;
+  fake.onDispatch = (id) => fake.emit({ type: "run.created", payload: { id: "run-start", userMessageId: id, status: "completed" } });
+  await prompt(context, sessionId, "start");
+  fake.onDispatch = saved;
 }
 
 function prompt(context: acp.ClientContext, sessionId: string, text: string): Promise<acp.PromptResponse> {
@@ -313,6 +320,7 @@ test("a mirrored run keeps streaming after an editor prompt queues behind it", a
   const fake = new FakeT3();
   await withAgent(fake, async (context, editor) => {
     const sessionId = await newSession(context, fake);
+    await startThread(context, fake, sessionId);
     fake.emit({ type: "run.created", payload: { id: "run-phone", status: "running" } });
     fake.item("run-phone", { id: "story", type: "assistant_message", text: "Once upon" });
     await waitFor(() => editor.updates.length === 1);
@@ -330,9 +338,10 @@ test("a mirrored run keeps streaming after an editor prompt queues behind it", a
     const text = editor.updates
       .filter((update) => update.sessionUpdate === "agent_message_chunk")
       .map((update) => (update as { content: { text: string } }).content.text);
-    assert.deepEqual(text, ["Once upon", " a time.", "pong"]);
-    const closed = editor.updates.find((update) => update.sessionUpdate === "tool_call_update") as acp.ToolCallUpdate;
-    assert.equal(closed.title, "Waited for the earlier T3 run to finish");
+    assert.deepEqual(text, ["Once upon", "pong"], "the rest of the earlier run does not read as the reply");
+    const cardUpdates = editor.updates.filter((update) => update.sessionUpdate === "tool_call_update") as acp.ToolCallUpdate[];
+    assert.deepEqual(cardUpdates[0]?.content, [{ type: "content", content: { type: "text", text: " a time." } }]);
+    assert.equal(cardUpdates.at(-1)?.title, "Waited for the earlier T3 run to finish");
   });
 });
 
@@ -396,7 +405,7 @@ test("a prompt fails with a clear message when T3 stays unreachable", async () =
 test("interleaved mirrored runs each keep their own text", async () => {
   const fake = new FakeT3();
   await withAgent(fake, async (context, editor) => {
-    await newSession(context, fake);
+    await startThread(context, fake, await newSession(context, fake));
     fake.item("run-2", { id: "r2", type: "assistant_message", text: "Hello " });
     fake.item("run-3", { id: "u3", type: "user_message", messageId: "m3", text: "next?" });
     fake.item("run-2", { id: "r2", type: "assistant_message", text: "Hello world" });
@@ -516,7 +525,7 @@ test("events buffered before the run was known do not override a newer reconnect
   });
 });
 
-test("closing the adapter while a session is being created starts no reconnect loop", async () => {
+test("closing the adapter while a session's thread is being created starts no reconnect loop", async () => {
   const fake = new FakeT3();
   let release: () => void = () => {};
   fake.createThreadGate = new Promise<void>((resolve) => {
@@ -527,11 +536,12 @@ test("closing the adapter while a session is being created starts no reconnect l
   const app = acp.client({ name: "test-editor" });
   await app.connectWith(agent.app(), async (context) => {
     await context.request(acp.methods.agent.initialize, { protocolVersion: 1, clientCapabilities: {} });
-    const created = context.request(acp.methods.agent.session.new, { cwd: fake.workspace, mcpServers: [] });
+    const session = await context.request(acp.methods.agent.session.new, { cwd: fake.workspace, mcpServers: [] });
+    const finished = context.request(acp.methods.agent.session.prompt, { sessionId: session.sessionId, prompt: [{ type: "text", text: "hi" }] });
     await new Promise((resolve) => setTimeout(resolve, 10));
     agent.close();
     release();
-    await assert.rejects(created, /shutting down/);
+    await assert.rejects(finished, /shutting down/);
   });
   const before = fake.subscribeFailures;
   await new Promise((resolve) => setTimeout(resolve, 700));
@@ -597,7 +607,7 @@ test("a new session uses the project's default model from T3's project settings"
     defaultModelSelection: { instanceId: "claudeAgent", model: "claude-opus-5-5" },
   };
   await withAgent(fake, async (context) => {
-    await newSession(context, fake);
+    await startThread(context, fake, await newSession(context, fake));
     assert.deepEqual(fake.created[0]?.modelSelection, { instanceId: "claudeAgentExtra", model: "claude-opus-5-5" });
   });
 });
@@ -607,13 +617,13 @@ test("a new session falls back to the project record, then T3's global default",
   onRecord.projectDefault = { instanceId: "codex", model: "gpt-test" };
   onRecord.settings = { projectSettingsOverrides: { other: { defaultModelSelection: { instanceId: "x", model: "y" } } }, defaultModelSelection: { instanceId: "claudeAgent", model: "m" } };
   await withAgent(onRecord, async (context) => {
-    await newSession(context, onRecord);
+    await startThread(context, onRecord, await newSession(context, onRecord));
     assert.deepEqual(onRecord.created[0]?.modelSelection, { instanceId: "codex", model: "gpt-test" });
   });
   const global = new FakeT3();
   global.settings = { projectSettingsOverrides: null, defaultModelSelection: { instanceId: "claudeAgent", model: "m" } };
   await withAgent(global, async (context) => {
-    await newSession(context, global);
+    await startThread(context, global, await newSession(context, global));
     assert.deepEqual(global.created[0]?.modelSelection, { instanceId: "claudeAgent", model: "m" });
   });
 });
@@ -623,7 +633,7 @@ test("once T3 has folded project settings, the project record's old default is i
   fake.projectDefault = { instanceId: "old", model: "stale-model" };
   fake.settings = { projectSettingsFolded: true, projectSettingsOverrides: {}, defaultModelSelection: { instanceId: "claudeAgent", model: "m" } };
   await withAgent(fake, async (context) => {
-    await newSession(context, fake);
+    await startThread(context, fake, await newSession(context, fake));
     assert.deepEqual(fake.created[0]?.modelSelection, { instanceId: "claudeAgent", model: "m" });
   });
 });
@@ -636,7 +646,7 @@ test("a project override that clears the default model falls back to T3's global
     defaultModelSelection: { instanceId: "claudeAgent", model: "m" },
   };
   await withAgent(fake, async (context) => {
-    await newSession(context, fake);
+    await startThread(context, fake, await newSession(context, fake));
     assert.deepEqual(fake.created[0]?.modelSelection, { instanceId: "claudeAgent", model: "m" });
   });
 });
@@ -649,7 +659,7 @@ test("a new session uses the project's runtime mode override", async () => {
     defaultModelSelection: { instanceId: "claudeAgent", model: "m" },
   };
   await withAgent(fake, async (context) => {
-    await newSession(context, fake);
+    await startThread(context, fake, await newSession(context, fake));
     assert.equal(fake.created[0]?.runtimeMode, "approval-required");
   });
 });
@@ -661,7 +671,39 @@ test("an empty model selection is skipped for the next default", async () => {
     defaultModelSelection: { instanceId: "claudeAgent", model: "m" },
   };
   await withAgent(fake, async (context) => {
-    await newSession(context, fake);
+    await startThread(context, fake, await newSession(context, fake));
     assert.deepEqual(fake.created[0]?.modelSelection, { instanceId: "claudeAgent", model: "m" });
+  });
+});
+
+test("opening a session creates no T3 thread until the first prompt", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context) => {
+    const sessionId = await newSession(context, fake);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(fake.created.length, 0);
+    assert.equal(fake.subscriptions.length, 0);
+    await startThread(context, fake, sessionId);
+    assert.equal(fake.created.length, 1);
+    await startThread(context, fake, sessionId);
+    assert.equal(fake.created.length, 1, "later prompts reuse the thread");
+  });
+});
+
+test("the first prompt uses the default model T3 has at that moment", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context) => {
+    const sessionId = await newSession(context, fake);
+    fake.settings = { defaultModelSelection: { instanceId: "claudeAgentExtra", model: "changed" } };
+    await startThread(context, fake, sessionId);
+    assert.deepEqual(fake.created[0]?.modelSelection, { instanceId: "claudeAgentExtra", model: "changed" });
+  });
+});
+
+test("opening a session still fails at once when T3 has no default model", async () => {
+  const fake = new FakeT3();
+  fake.settings = {};
+  await withAgent(fake, async (context) => {
+    await assert.rejects(context.request(acp.methods.agent.session.new, { cwd: fake.workspace, mcpServers: [] }), /no default model/);
   });
 });

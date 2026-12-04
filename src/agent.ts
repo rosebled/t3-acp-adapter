@@ -66,11 +66,22 @@ interface TurnView {
   lastAssistantMessage: { messageId: string; text: string } | undefined;
   /** Shown while the prompt waits behind another run in T3's queue. */
   queuedCard: "open" | "closed" | undefined;
+  /**
+   * Text the earlier run writes while this prompt waits. Lathe appends agent text to the newest
+   * entry, which is this prompt, so it goes inside the waiting card instead of reading as the reply.
+   */
+  queuedText: string;
+  queuedTextKey: string | undefined;
   /** Events that arrived before this prompt's run id was known; replayed once it is. */
   readonly early: Array<{ runId: string | undefined; event: Record<string, unknown> }>;
   /** Full-item fetches still in flight; awaited before the prompt returns. */
   readonly fetches: Set<Promise<void>>;
   readonly fetchedItems: Set<string>;
+}
+
+function threadOf(session: SessionState): string {
+  if (session.threadId === undefined) throw new Error("This session has no T3 thread yet.");
+  return session.threadId;
 }
 
 function createTurnView(messageId: string, mirrored = false): TurnView {
@@ -97,6 +108,8 @@ function createTurnView(messageId: string, mirrored = false): TurnView {
     seenAssistantText: false,
     lastAssistantMessage: undefined,
     queuedCard: undefined,
+    queuedText: "",
+    queuedTextKey: undefined,
     early: [],
     fetches: new Set(),
     fetchedItems: new Set(),
@@ -105,9 +118,10 @@ function createTurnView(messageId: string, mirrored = false): TurnView {
 
 interface SessionState {
   readonly sessionId: string;
-  readonly threadId: string;
+  /** Created on the first prompt, so a panel the user never types in leaves no empty T3 thread. */
+  threadId: string | undefined;
   readonly cwd: string;
-  readonly projectId: string;
+  readonly project: T3Project;
   /** Connection-scoped, so updates can reach the editor between prompts too. */
   readonly client: acp.AgentContext;
   active: TurnView | undefined;
@@ -266,24 +280,15 @@ export class T3AcpAgent {
         `No T3 project contains ${cwd}. Add this folder as a project in T3 Code, then start a new session.`,
       );
     }
+    // Fail now, not at the first prompt, when T3 has no model to start a thread with.
     const settings = await this.client.settings();
-    const overrides = projectOverrides(project, settings);
-    const modelSelection = await this.resolveModelSelection(overrides, settings);
-    const runtimeMode = [overrides.defaultRuntimeMode, settings.defaultRuntimeMode]
-      .find((mode): mode is string => typeof mode === "string" && RUNTIME_MODES.has(mode)) ?? "full-access";
-    const threadId = await this.client.createThread({
-      projectId: project.id,
-      title: path.basename(cwd) || "ACP session",
-      modelSelection,
-      runtimeMode,
-      interactionMode: "default",
-    });
-    const sessionId = threadId;
+    await this.resolveModelSelection(projectOverrides(project, settings), settings);
+    const sessionId = randomUUID();
     const session: SessionState = {
       sessionId,
-      threadId,
+      threadId: undefined,
       cwd,
-      projectId: project.id,
+      project,
       client,
       active: undefined,
       mirrors: new Map(),
@@ -306,8 +311,30 @@ export class T3AcpAgent {
     if (this.closed) throw new acp.RequestError(-32603, "The adapter is shutting down.");
     this.sessions.set(sessionId, session);
     info(`session ${sessionId} uses project "${project.title}" (${project.id})`);
-    void this.watch(session);
     return { sessionId };
+  }
+
+  /** Creates the session's T3 thread with the project's current defaults and starts watching it. */
+  private async ensureThread(session: SessionState): Promise<string> {
+    if (session.threadId !== undefined) return session.threadId;
+    const settings = await this.client.settings();
+    const overrides = projectOverrides(session.project, settings);
+    const modelSelection = await this.resolveModelSelection(overrides, settings);
+    const runtimeMode = [overrides.defaultRuntimeMode, settings.defaultRuntimeMode]
+      .find((mode): mode is string => typeof mode === "string" && RUNTIME_MODES.has(mode)) ?? "full-access";
+    const threadId = await this.client.createThread({
+      projectId: session.project.id,
+      title: path.basename(session.cwd) || "ACP session",
+      modelSelection,
+      runtimeMode,
+      interactionMode: "default",
+    });
+    // The editor may have gone away while the thread was being created.
+    if (this.closed || session.closed) throw new acp.RequestError(-32603, "The adapter is shutting down.");
+    session.threadId = threadId;
+    info(`session ${session.sessionId} created T3 thread ${threadId}`);
+    void this.watch(session);
+    return threadId;
   }
 
   private async resolveModelSelection(
@@ -335,7 +362,7 @@ export class T3AcpAgent {
 
   /** Keeps one thread subscription open for the session's lifetime, resubscribing after a lost connection. */
   private async watch(session: SessionState): Promise<void> {
-    if (session.closed) return;
+    if (session.closed || session.threadId === undefined) return;
     try {
       const stream = await this.client.subscribeThread(session.threadId, (values) => this.handleValues(session, values));
       if (session.closed) {
@@ -420,7 +447,8 @@ export class T3AcpAgent {
     if (session.connectionLost) this.armLostTimer(session);
 
     try {
-      await Promise.race([this.waitForSnapshot(session, 10_000), active.outcomePromise]);
+      const threadId = await Promise.race([this.ensureThread(session), active.outcomePromise.then(() => undefined)]);
+      if (threadId !== undefined) await Promise.race([this.waitForSnapshot(session, 10_000), active.outcomePromise]);
       if (active.cancelRequested && active.outcome === undefined) {
         this.finish(session, active, "cancelled");
       }
@@ -428,7 +456,7 @@ export class T3AcpAgent {
         const queue = [...session.runs.values()].some((status) => isActiveRunStatus(status));
         // Set before awaiting, so a cancel during the dispatch call arms the stop fallback.
         active.dispatched = true;
-        await this.client.dispatchMessage(session.threadId, text, { messageId: active.messageId, queue });
+        await this.client.dispatchMessage(threadOf(session), text, { messageId: active.messageId, queue });
         debug(`dispatched ${active.messageId} (${queue ? "queued" : "starting"})`);
         if (queue && active.outcome === undefined && (active.runStatus === undefined || active.runStatus === "queued")) {
           this.openQueuedCard(session, active);
@@ -464,6 +492,24 @@ export class T3AcpAgent {
       title: "Waiting for the current T3 run to finish",
       kind: "other",
       status: "pending",
+    });
+  }
+
+  /** The editor prompt waiting behind a mirrored run, while its waiting card is open. */
+  private waitingPrompt(session: SessionState, view: TurnView): TurnView | undefined {
+    if (!view.mirrored) return undefined;
+    const active = session.active;
+    return active !== undefined && active.queuedCard === "open" ? active : undefined;
+  }
+
+  private appendToQueuedCard(session: SessionState, active: TurnView, key: string, delta: string): void {
+    if (active.queuedTextKey !== undefined && active.queuedTextKey !== key) active.queuedText += "\n\n";
+    active.queuedTextKey = key;
+    active.queuedText += delta;
+    this.notifyUpdate(session, {
+      sessionUpdate: "tool_call_update",
+      toolCallId: `queued:${active.messageId}`,
+      content: [{ type: "content", content: { type: "text", text: active.queuedText } }],
     });
   }
 
@@ -724,11 +770,11 @@ export class T3AcpAgent {
     const runId = active.runId;
     if (runId === undefined || active.outcome !== undefined) return;
     const queued = active.runStatus === "queued";
-    const primary = queued ? this.client.cancelQueuedRun(session.threadId, runId) : this.client.interruptRun(session.threadId, runId);
+    const primary = queued ? this.client.cancelQueuedRun(threadOf(session), runId) : this.client.interruptRun(threadOf(session), runId);
     void primary
       .catch(() => {
         if (active.outcome !== undefined) return undefined;
-        return queued ? this.client.interruptRun(session.threadId, runId) : this.client.cancelQueuedRun(session.threadId, runId);
+        return queued ? this.client.interruptRun(threadOf(session), runId) : this.client.cancelQueuedRun(threadOf(session), runId);
       })
       .catch((error: unknown) => {
         if (active.outcome !== undefined) return;
@@ -755,7 +801,7 @@ export class T3AcpAgent {
     view.fetchedItems.add(key);
     const itemId = item.id;
     const fetch: Promise<void> = this.client
-      .turnItem(session.threadId, itemId)
+      .turnItem(threadOf(session), itemId)
       .then((full) => {
         if (isObject(full) && full.id === itemId) this.sendTool(session, view, full as T3TurnItem);
       })
@@ -781,6 +827,11 @@ export class T3AcpAgent {
         const delta = tracker.update(item.text);
         if (delta.length === 0) return;
         view.seenAssistantText = true;
+        const waiting = this.waitingPrompt(session, view);
+        if (waiting !== undefined) {
+          this.appendToQueuedCard(session, waiting, key, delta);
+          return;
+        }
         this.notifyUpdate(session, {
           sessionUpdate: "agent_message_chunk",
           content: { type: "text", text: delta },
@@ -798,6 +849,8 @@ export class T3AcpAgent {
         }
         const delta = tracker.update(item.text);
         if (delta.length === 0) return;
+        // The earlier run's thinking would also land under the waiting prompt; its text is enough.
+        if (this.waitingPrompt(session, view) !== undefined) return;
         this.notifyUpdate(session, {
           sessionUpdate: "agent_thought_chunk",
           content: { type: "text", text: delta },
@@ -976,7 +1029,7 @@ export class T3AcpAgent {
     if (state?.resolved === true) return;
     if (state !== undefined) state.resolved = true;
     try {
-      await this.client.respondToRuntimeRequest(session.threadId, requestId, decision);
+      await this.client.respondToRuntimeRequest(threadOf(session), requestId, decision);
     } catch (error) {
       warn(`could not answer T3 approval ${requestId}: ${describeError(error)}`);
     }
@@ -1033,7 +1086,7 @@ export class T3AcpAgent {
     // Dispatch is in flight: stop the thread if T3 never reports the run.
     if (active.cancelFallback !== undefined) return;
     const timer = setTimeout(() => {
-      if (active.runId !== undefined || active.outcome !== undefined) return;
+      if (active.runId !== undefined || active.outcome !== undefined || session.threadId === undefined) return;
       void this.client.stopThread(session.threadId).catch((error: unknown) => {
         warn(`could not stop the T3 thread: ${describeError(error)}`);
       });
