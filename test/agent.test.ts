@@ -1163,3 +1163,48 @@ test("a reconnect snapshot updates the menus with changes made in T3 meanwhile",
     assert.equal(option(update.configOptions, "mode")?.currentValue, "full-access");
   });
 });
+
+test("after a partly accepted change the editor is told what the thread runs with", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context, editor) => {
+    const sessionId = await menuSession(fake, context);
+    fake.onThreadCommand = (command) => {
+      if (command.type === "mode") throw new Error("mode rejected");
+    };
+    await assert.rejects(setOption(context, sessionId, "model", "opencode::opencode-go/flash"), /mode rejected/);
+    await waitFor(() => editor.updates.some((update) => update.sessionUpdate === "config_option_update"));
+    const update = editor.updates.filter((candidate) => candidate.sessionUpdate === "config_option_update").at(-1) as acp.ConfigOptionUpdate;
+    assert.equal(option(update.configOptions, "model")?.currentValue, "opencode::opencode-go/flash");
+  });
+});
+
+test("T3 events during a change do not flash intermediate choices in the menus", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context, editor) => {
+    const sessionId = await menuSession(fake, context);
+    fake.onThreadCommand = async (command) => {
+      if (command.type !== "model") return;
+      fake.emit({ type: "thread.provider-switched", payload: { id: THREAD, modelSelection: command.modelSelection, runtimeMode: "auto" } });
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    };
+    const response = await setOption(context, sessionId, "model", "opencode::opencode-go/flash");
+    assert.equal(option(response.configOptions, "mode")?.currentValue, "approval-required");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(editor.updates.filter((update) => update.sessionUpdate === "config_option_update").length, 0);
+  });
+});
+
+test("a model change keeps an approval mode changed in T3 meanwhile", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context) => {
+    const sessionId = await menuSession(fake, context);
+    fake.onThreadCommand = async (command) => {
+      if (command.type !== "model") return;
+      fake.emit({ type: "thread.runtime-mode-updated", payload: { id: THREAD, modelSelection: { instanceId: "claudeAgent", model: "opus" }, runtimeMode: "full-access" } });
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    };
+    const response = await setOption(context, sessionId, "model", "claudeAgent::sonnet");
+    assert.deepEqual(fake.threadCommands.map((command) => command.type), ["model"], "no mode command");
+    assert.equal(option(response.configOptions, "mode")?.currentValue, "full-access");
+  });
+});
