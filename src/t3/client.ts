@@ -306,7 +306,6 @@ export class T3Client {
       commandId: randomUUID(),
       threadId,
       runtimeMode,
-      createdAt: new Date().toISOString(),
     });
   }
 }

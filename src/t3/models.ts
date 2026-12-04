@@ -49,7 +49,7 @@ const RUNTIME_MODE_LABELS: ReadonlyArray<readonly [string, string, string]> = [
 export const RUNTIME_MODES: ReadonlySet<string> = new Set(RUNTIME_MODE_LABELS.map(([mode]) => mode));
 
 /** Option ids T3's drivers use for reasoning effort when a descriptor carries no `role`. */
-const EFFORT_OPTION_IDS = ["effort", "reasoningEffort", "thought_level", "variant"];
+const EFFORT_OPTION_IDS = ["effort", "reasoningEffort", "reasoning_effort", "reasoning", "thought_level", "thinking_level", "variant"];
 
 const SEPARATOR = "::";
 
@@ -140,13 +140,17 @@ export function withModel(providers: ReadonlyArray<T3Provider>, selection: Model
   if (parsed === undefined) return undefined;
   const found = findModel(usableProviders(providers), parsed.instanceId, parsed.slug);
   if (found === undefined) return undefined;
+  // Picking the current model again changes nothing, so its other options (e.g. fast mode) stay.
+  if (parsed.instanceId === selection.instanceId && parsed.slug === selection.model) return selection;
   const next: ModelSelection = { instanceId: parsed.instanceId, model: parsed.slug };
   const nextDescriptor = effortDescriptor(found.model);
-  const previous = findModel(providers, selection.instanceId, selection.model);
-  const previousDescriptor = effortDescriptor(previous?.model);
+  const previousDescriptor = effortDescriptor(findModel(providers, selection.instanceId, selection.model)?.model);
   if (nextDescriptor === undefined || previousDescriptor === undefined) return next;
-  const effort = currentEffort(previousDescriptor, selection);
-  return hasChoice(nextDescriptor, effort) ? { ...next, options: [{ id: nextDescriptor.id, value: effort }] } : next;
+  // Only an effort that was chosen carries over; otherwise the new model keeps its own default.
+  const chosen = selectionOptions(selection).find((option) => option.id === previousDescriptor.id)?.value;
+  return hasChoice(previousDescriptor, chosen) && hasChoice(nextDescriptor, chosen)
+    ? { ...next, options: [{ id: nextDescriptor.id, value: chosen }] }
+    : next;
 }
 
 export function withEffort(providers: ReadonlyArray<T3Provider>, selection: ModelSelection, value: string): ModelSelection | undefined {

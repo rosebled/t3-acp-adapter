@@ -26,6 +26,7 @@ class FakeT3 {
   readonly cancelledQueued: string[] = [];
   runs: Array<Record<string, unknown>> = [];
   turnItems: Array<Record<string, unknown>> = [];
+  thread: Record<string, unknown> | undefined;
   readonly fullItems = new Map<string, Record<string, unknown>>();
   turnItemCalls = 0;
   createThreadGate: Promise<void> | undefined;
@@ -40,6 +41,8 @@ class FakeT3 {
   readonly created: Array<Record<string, unknown>> = [];
   providers: Array<Record<string, unknown>> = [];
   readonly threadCommands: Array<Record<string, unknown>> = [];
+  /** Runs inside a thread command before it resolves; throwing makes T3 reject the command. */
+  onThreadCommand: (command: Record<string, unknown>) => void | Promise<void> = () => {};
 
   api(): T3Api {
     return {
@@ -48,10 +51,14 @@ class FakeT3 {
       ],
       config: async () => ({ settings: this.settings, providers: this.providers }),
       setThreadModel: async (threadId: string, modelSelection: unknown) => {
-        this.threadCommands.push({ type: "model", threadId, modelSelection });
+        const command = { type: "model", threadId, modelSelection };
+        await this.onThreadCommand(command);
+        this.threadCommands.push(command);
       },
       setThreadRuntimeMode: async (threadId: string, runtimeMode: string) => {
-        this.threadCommands.push({ type: "mode", threadId, runtimeMode });
+        const command = { type: "mode", threadId, runtimeMode };
+        await this.onThreadCommand(command);
+        this.threadCommands.push(command);
       },
       createThread: async (input: Record<string, unknown>) => {
         this.created.push(input);
@@ -75,7 +82,9 @@ class FakeT3 {
           this.dropBeforeSnapshot -= 1;
           setTimeout(() => fail(new Error("subscription rejected")), 5);
         } else if (!this.holdSnapshot) {
-          queueMicrotask(() => onValues([{ kind: "snapshot", projection: { runs: this.runs, turnItems: this.turnItems } }]));
+          queueMicrotask(() =>
+            onValues([{ kind: "snapshot", projection: { runs: this.runs, turnItems: this.turnItems, ...(this.thread === undefined ? {} : { thread: this.thread }) } }]),
+          );
         }
         return {
           requestId: String(this.subscriptions.length),
@@ -1033,5 +1042,124 @@ test("the first prompt follows T3's defaults unless a menu was used", async () =
     assert.deepEqual(fake.created[0]?.modelSelection, { instanceId: "claudeAgentExtra", model: "opus" });
     assert.deepEqual(fake.created[1]?.modelSelection, { instanceId: "claudeAgent", model: "opus", options: [{ id: "effort", value: "high" }] });
     assert.ok(editor.updates.some((update) => update.sessionUpdate === "config_option_update"), "the untouched panel's menus follow the new default");
+  });
+});
+
+async function menuSession(fake: FakeT3, context: acp.ClientContext, started = true): Promise<string> {
+  fake.providers = menuProviders();
+  fake.settings = { defaultModelSelection: { instanceId: "claudeAgent", model: "opus" }, defaultRuntimeMode: "auto" };
+  const sessionId = await newSession(context, fake);
+  if (started) await startThread(context, fake, sessionId);
+  return sessionId;
+}
+
+function setOption(context: acp.ClientContext, sessionId: string, configId: string, value: string): Promise<acp.SetSessionConfigOptionResponse> {
+  return context.request(acp.methods.agent.session.setConfigOption, { sessionId, configId, value });
+}
+
+test("T3's switch event reporting the old mode does not stop the mode change that follows", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context) => {
+    const sessionId = await menuSession(fake, context);
+    fake.onThreadCommand = async (command) => {
+      if (command.type !== "model") return;
+      fake.emit({ type: "thread.provider-switched", payload: { id: THREAD, modelSelection: command.modelSelection, runtimeMode: "auto" } });
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    };
+    const response = await setOption(context, sessionId, "model", "opencode::opencode-go/flash");
+    assert.deepEqual(fake.threadCommands.map((command) => command.type), ["model", "mode"]);
+    assert.equal(option(response.configOptions, "mode")?.currentValue, "approval-required");
+  });
+});
+
+test("when T3 accepts the model but rejects the mode, the menus show what the thread has", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context) => {
+    const sessionId = await menuSession(fake, context);
+    fake.onThreadCommand = (command) => {
+      if (command.type === "mode") throw new Error("mode rejected");
+    };
+    await assert.rejects(setOption(context, sessionId, "model", "opencode::opencode-go/flash"), /mode rejected/);
+    fake.onThreadCommand = () => {};
+    const response = await setOption(context, sessionId, "effort", "nonexistent").catch(() => undefined);
+    assert.equal(response, undefined);
+    const after = await setOption(context, sessionId, "mode", "full-access");
+    assert.equal(option(after.configOptions, "model")?.currentValue, "opencode::opencode-go/flash", "the accepted model is kept");
+    assert.deepEqual(fake.threadCommands, [
+      { type: "model", threadId: THREAD, modelSelection: { instanceId: "opencode", model: "opencode-go/flash" } },
+      { type: "mode", threadId: THREAD, runtimeMode: "full-access" },
+    ]);
+  });
+});
+
+test("overlapping changes run in order and a failed one does not undo a later success", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context) => {
+    const sessionId = await menuSession(fake, context);
+    fake.onThreadCommand = async (command) => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      if (command.type === "model") throw new Error("busy");
+    };
+    const first = setOption(context, sessionId, "model", "claudeAgent::sonnet");
+    const second = setOption(context, sessionId, "mode", "full-access");
+    await assert.rejects(first, /busy/);
+    const response = await second;
+    assert.equal(option(response.configOptions, "model")?.currentValue, "claudeAgent::opus");
+    assert.equal(option(response.configOptions, "mode")?.currentValue, "full-access");
+    assert.deepEqual(fake.threadCommands, [{ type: "mode", threadId: THREAD, runtimeMode: "full-access" }]);
+  });
+});
+
+test("a choice made while the thread is being created sends nothing the creation already used", async () => {
+  const fake = new FakeT3();
+  let release: () => void = () => {};
+  fake.createThreadGate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await withAgent(fake, async (context) => {
+    const sessionId = await menuSession(fake, context, false);
+    fake.onDispatch = (id) => fake.emit({ type: "run.created", payload: { id: "run-1", userMessageId: id, status: "completed" } });
+    const finished = prompt(context, sessionId, "hi");
+    await waitFor(() => fake.created.length === 1);
+    const changed = setOption(context, sessionId, "model", "claudeAgent::sonnet");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    release();
+    await finished;
+    const response = await changed;
+    assert.equal(option(response.configOptions, "model")?.currentValue, "claudeAgent::sonnet");
+    assert.deepEqual(fake.threadCommands, [{ type: "model", threadId: THREAD, modelSelection: { instanceId: "claudeAgent", model: "sonnet" } }], "the thread was created with the old model, so the new one is sent once");
+  });
+});
+
+test("switching models keeps a chosen effort but not the previous model's default", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context) => {
+    const sessionId = await menuSession(fake, context, false);
+    // Sonnet runs at high unless told otherwise; Opus at medium.
+    const claude = fake.providers[0] as { models: Array<{ capabilities: { optionDescriptors: Array<Record<string, unknown>> } }> };
+    claude.models[1]!.capabilities.optionDescriptors[0]!.currentValue = "high";
+    const unchosen = await setOption(context, sessionId, "model", "claudeAgent::sonnet");
+    assert.equal(option(unchosen.configOptions, "effort")?.currentValue, "high", "the new model's own default, not Opus's medium");
+    await setOption(context, sessionId, "model", "claudeAgentExtra::opus");
+    await setOption(context, sessionId, "effort", "high");
+    const chosen = await setOption(context, sessionId, "model", "claudeAgent::sonnet");
+    assert.equal(option(chosen.configOptions, "effort")?.currentValue, "high");
+    const again = await setOption(context, sessionId, "model", "claudeAgent::sonnet");
+    assert.equal(option(again.configOptions, "effort")?.currentValue, "high", "picking the same model again keeps its options");
+    await startThread(context, fake, sessionId);
+    assert.deepEqual(fake.created[0]?.modelSelection, { instanceId: "claudeAgent", model: "sonnet", options: [{ id: "effort", value: "high" }] });
+  });
+});
+
+test("a reconnect snapshot updates the menus with changes made in T3 meanwhile", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context, editor) => {
+    await menuSession(fake, context);
+    fake.thread = { id: THREAD, modelSelection: { instanceId: "claudeAgentExtra", model: "opus" }, runtimeMode: "full-access" };
+    fake.live.fail(new Error("socket closed"));
+    await waitFor(() => editor.updates.some((update) => update.sessionUpdate === "config_option_update"));
+    const update = editor.updates.find((candidate) => candidate.sessionUpdate === "config_option_update") as acp.ConfigOptionUpdate;
+    assert.equal(option(update.configOptions, "model")?.currentValue, "claudeAgentExtra::opus");
+    assert.equal(option(update.configOptions, "mode")?.currentValue, "full-access");
   });
 });

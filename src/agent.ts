@@ -94,6 +94,10 @@ interface TurnView {
   readonly fetchedItems: Set<string>;
 }
 
+function sameSelection(left: ModelSelection, right: ModelSelection): boolean {
+  return JSON.stringify(left) === JSON.stringify(right);
+}
+
 function threadOf(session: SessionState): string {
   if (session.threadId === undefined) throw new Error("This session has no T3 thread yet.");
   return session.threadId;
@@ -146,6 +150,10 @@ interface SessionState {
   providers: T3Provider[];
   /** Set once the editor picks from a menu; until then the first prompt follows T3's current defaults. */
   configChosen: boolean;
+  /** What the T3 thread is known to run with: from its creation, accepted commands and T3's events. */
+  applied: { selection: ModelSelection; runtimeMode: string } | undefined;
+  /** Menu changes run one at a time, so each compares against settled state. */
+  configQueue: Promise<unknown>;
   /** Connection-scoped, so updates can reach the editor between prompts too. */
   readonly client: acp.AgentContext;
   active: TurnView | undefined;
@@ -318,6 +326,8 @@ export class T3AcpAgent {
       runtimeMode: defaults.runtimeMode,
       providers,
       configChosen: false,
+      applied: undefined,
+      configQueue: Promise.resolve(),
       client,
       active: undefined,
       mirrors: new Map(),
@@ -360,68 +370,87 @@ export class T3AcpAgent {
     return buildConfigOptions(session.providers, session.selection, session.runtimeMode);
   }
 
-  private async setConfigOption(params: acp.SetSessionConfigOptionRequest): Promise<acp.SetSessionConfigOptionResponse> {
+  private setConfigOption(params: acp.SetSessionConfigOptionRequest): Promise<acp.SetSessionConfigOptionResponse> {
     const session = this.sessions.get(params.sessionId);
-    if (session === undefined) throw new acp.RequestError(-32602, `Unknown session ${params.sessionId}.`);
+    if (session === undefined) return Promise.reject(new acp.RequestError(-32602, `Unknown session ${params.sessionId}.`));
+    const result = session.configQueue.then(() => this.applyConfigOption(session, params));
+    session.configQueue = result.catch(() => undefined);
+    return result;
+  }
+
+  private async applyConfigOption(session: SessionState, params: acp.SetSessionConfigOptionRequest): Promise<acp.SetSessionConfigOptionResponse> {
     if (typeof params.value !== "string") throw new acp.RequestError(-32602, `${params.configId} takes a choice, not a switch.`);
-    const previous = { selection: session.selection, runtimeMode: session.runtimeMode };
+    let { selection, runtimeMode } = session;
     if (params.configId === MODEL_CONFIG_ID) {
-      const selection = withModel(session.providers, session.selection, params.value);
-      if (selection === undefined) throw new acp.RequestError(-32602, `T3 has no usable model ${params.value}.`);
-      session.selection = selection;
-      session.runtimeMode = normalizeMode(session.providers, selection, session.runtimeMode);
+      const next = withModel(session.providers, selection, params.value);
+      if (next === undefined) throw new acp.RequestError(-32602, `T3 has no usable model ${params.value}.`);
+      selection = next;
+      runtimeMode = normalizeMode(session.providers, next, runtimeMode);
     } else if (params.configId === EFFORT_CONFIG_ID) {
-      const selection = withEffort(session.providers, session.selection, params.value);
-      if (selection === undefined) throw new acp.RequestError(-32602, `This model has no reasoning level ${params.value}.`);
-      session.selection = selection;
+      const next = withEffort(session.providers, selection, params.value);
+      if (next === undefined) throw new acp.RequestError(-32602, `This model has no reasoning level ${params.value}.`);
+      selection = next;
     } else if (params.configId === MODE_CONFIG_ID) {
       if (!RUNTIME_MODES.has(params.value)) throw new acp.RequestError(-32602, `Unknown approval mode ${params.value}.`);
-      session.runtimeMode = normalizeMode(session.providers, session.selection, params.value);
+      runtimeMode = normalizeMode(session.providers, selection, params.value);
     } else {
       throw new acp.RequestError(-32602, `Unknown option ${params.configId}.`);
     }
     session.configChosen = true;
+    // Before the thread exists the choice is just remembered; a thread being created may already have
+    // read the old one, so the difference is sent once it exists.
+    session.selection = selection;
+    session.runtimeMode = runtimeMode;
+    if (session.creatingThread !== undefined) await session.creatingThread.catch(() => undefined);
     try {
-      // A thread being created read the old choices; apply the new ones once it exists.
-      if (session.creatingThread !== undefined) await session.creatingThread.catch(() => undefined);
-      await this.applyToThread(session, previous);
+      await this.applyToThread(session, selection, runtimeMode);
     } catch (error) {
-      session.selection = previous.selection;
-      session.runtimeMode = previous.runtimeMode;
+      // Show what the thread really runs with, including any part of the change T3 accepted.
+      if (session.applied !== undefined) {
+        session.selection = session.applied.selection;
+        session.runtimeMode = session.applied.runtimeMode;
+      }
       throw new acp.RequestError(-32603, `T3 did not accept the change: ${describeError(error)}`);
     }
     return { configOptions: this.configOptions(session) };
   }
 
-  /** Sends changed choices to the session's thread; before the first prompt they wait for its creation. */
-  private async applyToThread(session: SessionState, previous: { selection: ModelSelection; runtimeMode: string }): Promise<void> {
+  /** Sends what differs from the thread's known state; each accepted command updates that state. */
+  private async applyToThread(session: SessionState, selection: ModelSelection, runtimeMode: string): Promise<void> {
     const threadId = session.threadId;
-    if (threadId === undefined) return;
-    if (JSON.stringify(previous.selection) !== JSON.stringify(session.selection)) {
-      await this.client.setThreadModel(threadId, session.selection);
+    const applied = session.applied;
+    if (threadId === undefined || applied === undefined) return;
+    if (!sameSelection(applied.selection, selection)) {
+      await this.client.setThreadModel(threadId, selection);
+      applied.selection = selection;
     }
-    if (previous.runtimeMode !== session.runtimeMode) {
-      await this.client.setThreadRuntimeMode(threadId, session.runtimeMode);
+    // Read after the model change: T3's switch event may have reported the thread's mode meanwhile.
+    if (applied.runtimeMode !== runtimeMode) {
+      await this.client.setThreadRuntimeMode(threadId, runtimeMode);
+      applied.runtimeMode = runtimeMode;
     }
+    session.selection = applied.selection;
+    session.runtimeMode = applied.runtimeMode;
   }
 
   /** Keeps the editor's menus in step when the thread's model or mode changes in T3 itself. */
   private trackThreadSettings(session: SessionState, event: Record<string, unknown>): void {
     const type = event.type;
     if (type !== "thread.model-selection-updated" && type !== "thread.runtime-mode-updated" && type !== "thread.provider-switched") return;
-    const thread = event.payload;
-    if (!isObject(thread)) return;
-    let changed = false;
+    this.syncThreadSettings(session, event.payload);
+  }
+
+  /** Adopts the thread's model and mode as T3 reports them (an event's thread, or a snapshot's). */
+  private syncThreadSettings(session: SessionState, thread: unknown): void {
+    if (!isObject(thread) || session.applied === undefined) return;
     const selection = modelSelectionFrom(thread.modelSelection);
-    if (selection !== undefined && JSON.stringify(selection) !== JSON.stringify(session.selection)) {
-      session.selection = selection;
-      changed = true;
-    }
-    if (typeof thread.runtimeMode === "string" && RUNTIME_MODES.has(thread.runtimeMode) && thread.runtimeMode !== session.runtimeMode) {
-      session.runtimeMode = thread.runtimeMode;
-      changed = true;
-    }
-    if (changed) this.notifyUpdate(session, { sessionUpdate: "config_option_update", configOptions: this.configOptions(session) });
+    if (selection !== undefined) session.applied.selection = selection;
+    if (typeof thread.runtimeMode === "string" && RUNTIME_MODES.has(thread.runtimeMode)) session.applied.runtimeMode = thread.runtimeMode;
+    const { selection: nextSelection, runtimeMode } = session.applied;
+    if (sameSelection(nextSelection, session.selection) && runtimeMode === session.runtimeMode) return;
+    session.selection = nextSelection;
+    session.runtimeMode = runtimeMode;
+    this.notifyUpdate(session, { sessionUpdate: "config_option_update", configOptions: this.configOptions(session) });
   }
 
   /** Creates the session's T3 thread with the project's current defaults and starts watching it. */
@@ -448,16 +477,18 @@ export class T3AcpAgent {
         this.notifyUpdate(session, { sessionUpdate: "config_option_update", configOptions: this.configOptions(session) });
       }
     }
+    const created = { selection: session.selection, runtimeMode: session.runtimeMode };
     const threadId = await this.client.createThread({
       projectId: session.project.id,
       title: path.basename(session.cwd) || "ACP session",
-      modelSelection: session.selection,
-      runtimeMode: session.runtimeMode,
+      modelSelection: created.selection,
+      runtimeMode: created.runtimeMode,
       interactionMode: "default",
     });
     // The editor may have gone away while the thread was being created.
     if (this.closed || session.closed) throw new acp.RequestError(-32603, "The adapter is shutting down.");
     session.threadId = threadId;
+    session.applied = created;
     info(`session ${session.sessionId} created T3 thread ${threadId}`);
     void this.watch(session);
     return threadId;
@@ -707,6 +738,8 @@ export class T3AcpAgent {
       session.lostTimer = undefined;
       info(`reconnected to T3 thread ${session.threadId}`);
     }
+    // After a reconnect, changes made in T3 while cut off arrive only in the snapshot.
+    this.syncThreadSettings(session, projection.thread);
     const runs = Array.isArray(projection.runs) ? projection.runs : [];
     session.runs.clear();
     for (const run of runs) {
