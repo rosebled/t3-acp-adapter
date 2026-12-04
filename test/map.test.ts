@@ -7,6 +7,7 @@ import {
   DeltaTracker,
   approvalOptions,
   diffHunks,
+  filePathFromUrl,
   mentionLabel,
   promptFromBlocks,
   describeToolItem,
@@ -241,11 +242,33 @@ test("mentions become paths, and selections keep their text", () => {
     { type: "text", text: " and this:\n" },
     { type: "resource", resource: { uri: "zed:///agent/untitled-buffer#L3:3", text: "a ```fenced``` note" } },
     { type: "resource", resource: { uri: "file:///Users/me/whole.rs", text: "lots of code" } },
-  ]);
+  ], (filePath) => (filePath === "/Users/me/whole.rs" ? "lots of code" : undefined));
   assert.equal(
     prompt,
     "Fix `/Users/me/Projects/zed/src/my file.rs` using `/Users/me/Projects/zed/src/lib.rs` (symbol `parse`) (lines 10-20):\n```\nfn parse() {}\n```\n and this:\n" +
       "a selection from an unsaved tab (line 3):\n````\na ```fenced``` note\n````\n`/Users/me/whole.rs`",
   );
   assert.equal(mentionLabel("https://example.com/page"), "https://example.com/page");
+});
+
+test("whole files keep their text when the editor's copy differs from disk", () => {
+  const block = { type: "resource" as const, resource: { uri: "file:///p/app.ts", text: "// unsaved edit" } };
+  assert.equal(
+    promptFromBlocks([block], () => "// saved"),
+    "`/p/app.ts` (as open in the editor, including unsaved changes):\n```\n// unsaved edit\n```\n",
+  );
+  assert.match(promptFromBlocks([block]), /unsaved edit/);
+  const ranged = { type: "resource" as const, resource: { uri: "file:///p/app.ts?range=1-5", text: "snippet" } };
+  assert.match(promptFromBlocks([ranged], () => "snippet"), /snippet\n```/);
+});
+
+test("mention paths survive odd names, Windows forms and other range styles", () => {
+  assert.equal(mentionLabel("file:///tmp/100%_done.txt"), "`/tmp/100%_done.txt`");
+  assert.equal(filePathFromUrl(new URL("file:///C:/project/src/main.rs")), "C:\\project\\src\\main.rs");
+  assert.equal(filePathFromUrl(new URL("file://server/share/file.rs")), "\\\\server\\share\\file.rs");
+  assert.equal(mentionLabel("file:///tmp/a%60b.rs"), "`` /tmp/a`b.rs ``");
+  assert.equal(mentionLabel("file:///tmp/a.rs#L10-L20"), "`/tmp/a.rs` (lines 10-20)");
+  assert.equal(mentionLabel("file:///tmp/a.rs#L10-20"), "`/tmp/a.rs` (lines 10-20)");
+  const many = promptFromBlocks([{ type: "resource", resource: { uri: "zed:///agent/diagnostics", text: "`a` ".repeat(130000) } }]);
+  assert.ok(many.startsWith("zed:///agent/diagnostics:\n```\n"));
 });

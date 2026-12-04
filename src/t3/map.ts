@@ -371,39 +371,81 @@ export class DeltaTracker {
   }
 }
 
+/** Decodes valid percent-escapes and leaves a literal `%` (allowed in file names) alone. */
+function decodePath(text: string): string {
+  return text.replace(/(?:%[0-9A-Fa-f]{2})+/g, (sequence) => {
+    try {
+      return decodeURIComponent(sequence);
+    } catch {
+      return sequence;
+    }
+  });
+}
+
+/** The local path a file: URL names, including Windows drive (`/C:/x`) and network (`//host/x`) forms. */
+export function filePathFromUrl(url: URL): string {
+  const decoded = decodePath(url.pathname);
+  if (url.host !== "") return `\\\\${url.host}${decoded.replaceAll("/", "\\")}`;
+  if (/^\/[A-Za-z]:/.test(decoded)) return decoded.slice(1).replaceAll("/", "\\");
+  return decoded;
+}
+
+/** Inline code that stays intact when the text itself contains backticks. */
+function inlineCode(text: string): string {
+  let longestRun = 0;
+  for (const match of text.matchAll(/`+/g)) longestRun = Math.max(longestRun, match[0].length);
+  const fence = "`".repeat(longestRun + 1);
+  const padding = longestRun > 0 ? " " : "";
+  return `${fence}${padding}${text}${padding}${fence}`;
+}
+
+function lineRange(hash: string): string {
+  const match = /^L(\d+)(?:[:-]L?(\d+))?$/.exec(hash.replace(/^#/, ""));
+  if (match === null) return "";
+  return match[2] === undefined || match[2] === match[1] ? ` (line ${match[1]})` : ` (lines ${match[1]}-${match[2]})`;
+}
+
+function parseUrl(uri: string): URL | undefined {
+  try {
+    return new URL(uri);
+  } catch {
+    return undefined;
+  }
+}
+
 /**
- * How a mention reads in T3's message: a backticked path with its line range or symbol,
+ * How a mention reads in T3's message: an inline-code path with its line range or symbol,
  * or the URI itself for anything that isn't a file.
  */
 export function mentionLabel(uri: string, name?: string | null): string {
-  let url: URL;
-  try {
-    url = new URL(uri);
-  } catch {
-    return name ?? uri;
-  }
-  const lines = /^L(\d+)(?::(\d+))?$/.exec(url.hash.slice(1));
-  const range = lines === null ? "" : lines[2] === undefined || lines[2] === lines[1] ? ` (line ${lines[1]})` : ` (lines ${lines[1]}-${lines[2]})`;
+  const url = parseUrl(uri);
+  if (url === undefined) return name ?? uri;
+  const range = lineRange(url.hash);
   if (url.protocol === "file:") {
     const symbol = url.searchParams.get("symbol");
-    return `\`${decodeURIComponent(url.pathname)}\`${symbol === null ? "" : ` (symbol \`${symbol}\`)`}${range}`;
+    return `${inlineCode(filePathFromUrl(url))}${symbol === null ? "" : ` (symbol ${inlineCode(symbol)})`}${range}`;
   }
   if (url.protocol === "zed:" && url.pathname.endsWith("/untitled-buffer")) return `a selection from an unsaved tab${range}`;
   return uri;
 }
 
 function fenced(text: string): string {
-  const longestRun = Math.max(2, ...[...text.matchAll(/`+/g)].map((match) => match[0].length));
+  let longestRun = 2;
+  for (const match of text.matchAll(/`+/g)) longestRun = Math.max(longestRun, match[0].length);
   const fence = "`".repeat(longestRun + 1);
   return `${fence}\n${text}${text.endsWith("\n") ? "" : "\n"}${fence}`;
 }
 
+/** Reads a file's saved contents, or undefined when it can't be read here. */
+export type DiskReader = (filePath: string) => string | undefined;
+
 /**
  * Flattens an ACP prompt into T3 message text. Editors split text around mentions, so text
- * blocks join without separators. Whole files become paths (the agent reads them itself);
- * selections, symbols and other embedded context keep their text.
+ * blocks join without separators. A whole file becomes just its path when the editor's copy
+ * matches the saved file (the agent reads it itself); otherwise, as with unsaved edits or a
+ * file this machine can't read, and for selections, symbols and other context, the text is kept.
  */
-export function promptFromBlocks(blocks: ReadonlyArray<acp.ContentBlock>): string {
+export function promptFromBlocks(blocks: ReadonlyArray<acp.ContentBlock>, readDisk: DiskReader = () => undefined): string {
   let text = "";
   for (const block of blocks) {
     switch (block.type) {
@@ -416,17 +458,16 @@ export function promptFromBlocks(blocks: ReadonlyArray<acp.ContentBlock>): strin
       case "resource": {
         const resource = block.resource;
         const label = mentionLabel(resource.uri);
-        let wholeFile = false;
-        try {
-          const url = new URL(resource.uri);
-          wholeFile = url.protocol === "file:" && url.hash === "" && !url.searchParams.has("symbol");
-        } catch {
-          wholeFile = false;
+        if (!("text" in resource) || typeof resource.text !== "string") {
+          text += label;
+          break;
         }
-        if (wholeFile || !("text" in resource) || typeof resource.text !== "string") {
+        const url = parseUrl(resource.uri);
+        const wholeFile = url !== undefined && url.protocol === "file:" && url.hash === "" && url.search === "";
+        if (wholeFile && readDisk(filePathFromUrl(url)) === resource.text) {
           text += label;
         } else {
-          text += `${label}:\n${fenced(resource.text)}\n`;
+          text += `${label}${wholeFile ? " (as open in the editor, including unsaved changes)" : ""}:\n${fenced(resource.text)}\n`;
         }
         break;
       }

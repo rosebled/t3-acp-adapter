@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { readFileSync, statSync } from "node:fs";
 import path from "node:path";
 
 import * as acp from "@agentclientprotocol/sdk";
@@ -126,6 +127,17 @@ function modelSelectionFrom(value: unknown): ModelSelection | undefined {
   return { instanceId: value.instanceId, model: value.model, ...(value.options === undefined ? {} : { options: value.options }) };
 }
 
+const MAX_COMPARED_FILE_BYTES = 5_000_000;
+
+function readSavedFile(filePath: string): string | undefined {
+  try {
+    if (statSync(filePath).size > MAX_COMPARED_FILE_BYTES) return undefined;
+    return readFileSync(filePath, "utf8");
+  } catch {
+    return undefined;
+  }
+}
+
 const RUNTIME_MODES = new Set(["approval-required", "auto-accept-edits", "auto", "full-access"]);
 
 export class T3AcpAgent {
@@ -236,7 +248,7 @@ export class T3AcpAgent {
     if (session.active !== undefined) {
       throw new acp.RequestError(-32603, "A T3 run is already active in this session.");
     }
-    const text = promptFromBlocks(params.prompt);
+    const text = promptFromBlocks(params.prompt, readSavedFile);
     if (text.trim().length === 0) {
       throw new acp.RequestError(-32602, "The prompt contains no text.");
     }
