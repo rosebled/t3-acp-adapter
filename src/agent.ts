@@ -169,6 +169,7 @@ function eventRunId(event: Record<string, unknown>): string | undefined {
 function modelSelectionFrom(value: unknown): ModelSelection | undefined {
   if (!isObject(value)) return undefined;
   if (typeof value.instanceId !== "string" || typeof value.model !== "string") return undefined;
+  if (value.instanceId.trim() === "" || value.model.trim() === "") return undefined;
   return { instanceId: value.instanceId, model: value.model, ...(value.options === undefined ? {} : { options: value.options }) };
 }
 
@@ -184,6 +185,25 @@ function readSavedFile(filePath: string): string | undefined {
 }
 
 const RUNTIME_MODES = new Set(["approval-required", "auto-accept-edits", "auto", "full-access"]);
+
+interface ProjectOverrides {
+  readonly defaultModelSelection?: unknown;
+  readonly defaultRuntimeMode?: unknown;
+}
+
+/**
+ * The project's own settings, resolved the way T3's resolveProjectOverrides does: once T3 has folded
+ * legacy project settings into settings.projectSettingsOverrides, the project record is ignored;
+ * before that, the record's default model applies unless the stored override replaces it.
+ */
+function projectOverrides(project: T3Project, settings: T3Settings): ProjectOverrides {
+  const stored = settings.projectSettingsOverrides?.[project.id] ?? undefined;
+  if (settings.projectSettingsFolded === true) return stored ?? {};
+  return {
+    ...(project.defaultModelSelection == null ? {} : { defaultModelSelection: project.defaultModelSelection }),
+    ...stored,
+  };
+}
 const DEFAULT_RECONNECT_GRACE_MS = 30_000;
 const MAX_RETRY_DELAY_MS = 5_000;
 const MAX_MIRRORED_RUNS = 16;
@@ -247,10 +267,10 @@ export class T3AcpAgent {
       );
     }
     const settings = await this.client.settings();
-    const modelSelection = await this.resolveModelSelection(project, settings);
-    const runtimeMode = typeof settings.defaultRuntimeMode === "string" && RUNTIME_MODES.has(settings.defaultRuntimeMode)
-      ? settings.defaultRuntimeMode
-      : "full-access";
+    const overrides = projectOverrides(project, settings);
+    const modelSelection = await this.resolveModelSelection(overrides, settings);
+    const runtimeMode = [overrides.defaultRuntimeMode, settings.defaultRuntimeMode]
+      .find((mode): mode is string => typeof mode === "string" && RUNTIME_MODES.has(mode)) ?? "full-access";
     const threadId = await this.client.createThread({
       projectId: project.id,
       title: path.basename(cwd) || "ACP session",
@@ -291,7 +311,7 @@ export class T3AcpAgent {
   }
 
   private async resolveModelSelection(
-    project: T3Project,
+    overrides: ProjectOverrides,
     settings: T3Settings,
   ): Promise<ModelSelection> {
     const provider = this.options.provider;
@@ -302,13 +322,7 @@ export class T3AcpAgent {
       }
       return { instanceId: provider, model };
     }
-    // Newer T3 keeps the project's default in settings.projectSettingsOverrides; older T3 keeps it on the project.
-    const candidates = [
-      settings.projectSettingsOverrides?.[project.id]?.defaultModelSelection,
-      project.defaultModelSelection,
-      settings.defaultModelSelection,
-      settings.fallbackModelSelection,
-    ];
+    const candidates = [overrides.defaultModelSelection, settings.defaultModelSelection, settings.fallbackModelSelection];
     for (const candidate of candidates) {
       const selection = modelSelectionFrom(candidate);
       if (selection !== undefined) return selection;

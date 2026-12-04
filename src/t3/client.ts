@@ -23,7 +23,11 @@ export interface T3Project {
 
 export interface T3Settings {
   /** Per-project settings keyed by project id; T3 moved project default models here from the project record. */
-  readonly projectSettingsOverrides?: Readonly<Record<string, { readonly defaultModelSelection?: ModelSelection | null } | null>> | null;
+  readonly projectSettingsOverrides?: Readonly<
+    Record<string, { readonly defaultModelSelection?: ModelSelection | null; readonly defaultRuntimeMode?: string } | null>
+  > | null;
+  /** True once T3 has moved legacy per-project settings into projectSettingsOverrides; the project record is then ignored. */
+  readonly projectSettingsFolded?: boolean;
   readonly defaultModelSelection?: ModelSelection | null;
   readonly fallbackModelSelection?: ModelSelection | null;
   readonly defaultRuntimeMode?: string;

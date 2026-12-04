@@ -617,3 +617,51 @@ test("a new session falls back to the project record, then T3's global default",
     assert.deepEqual(global.created[0]?.modelSelection, { instanceId: "claudeAgent", model: "m" });
   });
 });
+
+test("once T3 has folded project settings, the project record's old default is ignored", async () => {
+  const fake = new FakeT3();
+  fake.projectDefault = { instanceId: "old", model: "stale-model" };
+  fake.settings = { projectSettingsFolded: true, projectSettingsOverrides: {}, defaultModelSelection: { instanceId: "claudeAgent", model: "m" } };
+  await withAgent(fake, async (context) => {
+    await newSession(context, fake);
+    assert.deepEqual(fake.created[0]?.modelSelection, { instanceId: "claudeAgent", model: "m" });
+  });
+});
+
+test("a project override that clears the default model falls back to T3's global default", async () => {
+  const fake = new FakeT3();
+  fake.projectDefault = { instanceId: "old", model: "stale-model" };
+  fake.settings = {
+    projectSettingsOverrides: { "project-1": { defaultModelSelection: null } },
+    defaultModelSelection: { instanceId: "claudeAgent", model: "m" },
+  };
+  await withAgent(fake, async (context) => {
+    await newSession(context, fake);
+    assert.deepEqual(fake.created[0]?.modelSelection, { instanceId: "claudeAgent", model: "m" });
+  });
+});
+
+test("a new session uses the project's runtime mode override", async () => {
+  const fake = new FakeT3();
+  fake.settings = {
+    defaultRuntimeMode: "auto",
+    projectSettingsOverrides: { "project-1": { defaultRuntimeMode: "approval-required" } },
+    defaultModelSelection: { instanceId: "claudeAgent", model: "m" },
+  };
+  await withAgent(fake, async (context) => {
+    await newSession(context, fake);
+    assert.equal(fake.created[0]?.runtimeMode, "approval-required");
+  });
+});
+
+test("an empty model selection is skipped for the next default", async () => {
+  const fake = new FakeT3();
+  fake.settings = {
+    projectSettingsOverrides: { "project-1": { defaultModelSelection: { instanceId: "", model: " " } } },
+    defaultModelSelection: { instanceId: "claudeAgent", model: "m" },
+  };
+  await withAgent(fake, async (context) => {
+    await newSession(context, fake);
+    assert.deepEqual(fake.created[0]?.modelSelection, { instanceId: "claudeAgent", model: "m" });
+  });
+});
