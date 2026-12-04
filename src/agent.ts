@@ -72,6 +72,8 @@ interface TurnView {
    */
   queuedText: string;
   queuedTextKey: string | undefined;
+  /** The runs this prompt queued behind; only their text goes into its waiting card. */
+  readonly waitedRunIds: Set<string>;
   /** Events that arrived before this prompt's run id was known; replayed once it is. */
   readonly early: Array<{ runId: string | undefined; event: Record<string, unknown> }>;
   /** Full-item fetches still in flight; awaited before the prompt returns. */
@@ -110,6 +112,7 @@ function createTurnView(messageId: string, mirrored = false): TurnView {
     queuedCard: undefined,
     queuedText: "",
     queuedTextKey: undefined,
+    waitedRunIds: new Set(),
     early: [],
     fetches: new Set(),
     fetchedItems: new Set(),
@@ -466,7 +469,10 @@ export class T3AcpAgent {
         const queue = [...session.runs.values()].some((status) => isActiveRunStatus(status));
         // Opened before dispatching: the editor already shows this prompt as its newest entry, so the
         // earlier run's text must go into the card from now on, not after the dispatch round trip.
-        if (queue) this.openQueuedCard(session, active);
+        if (queue) {
+          for (const [runId, status] of session.runs) if (isActiveRunStatus(status)) active.waitedRunIds.add(runId);
+          this.openQueuedCard(session, active);
+        }
         // Set before awaiting, so a cancel during the dispatch call arms the stop fallback.
         active.dispatched = true;
         await this.client.dispatchMessage(threadOf(session), text, { messageId: active.messageId, queue });
@@ -481,6 +487,9 @@ export class T3AcpAgent {
       if (outcome === "cancelled") return { stopReason: "cancelled" };
       return { stopReason: "end_turn" };
     } catch (error) {
+      // Mark the waiting card failed before the editor gets the error, as the normal failure path does.
+      this.closeQueuedCard(session, active, "failed");
+      await session.notifications;
       if (error instanceof acp.RequestError) throw error;
       throw new acp.RequestError(-32603, describeError(error));
     } finally {
@@ -511,9 +520,10 @@ export class T3AcpAgent {
    * closing too, since late items would otherwise land in the prompt's own reply.
    */
   private waitingPrompt(session: SessionState, view: TurnView): TurnView | undefined {
-    if (!view.mirrored) return undefined;
+    if (!view.mirrored || view.runId === undefined) return undefined;
     const active = session.active;
-    return active !== undefined && active.queuedCard !== undefined ? active : undefined;
+    if (active === undefined || active.queuedCard === undefined) return undefined;
+    return active.waitedRunIds.has(view.runId) ? active : undefined;
   }
 
   private appendToQueuedCard(session: SessionState, active: TurnView, key: string, delta: string): void {
@@ -681,7 +691,8 @@ export class T3AcpAgent {
   private belongsToMirror(session: SessionState, active: TurnView, event: Record<string, unknown>): boolean {
     if (event.type !== "turn-item.updated" && event.type !== "plan.updated") return false;
     const runId = eventRunId(event);
-    return runId !== undefined && runId !== active.runId && session.mirrors.has(runId);
+    // A run the prompt queued behind counts even if it had written nothing before the prompt was sent.
+    return runId !== undefined && runId !== active.runId && (session.mirrors.has(runId) || active.waitedRunIds.has(runId));
   }
 
   /** Runs T3 starts while the editor is idle: another device, or a background task finishing. */

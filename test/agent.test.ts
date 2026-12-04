@@ -29,6 +29,7 @@ class FakeT3 {
   readonly fullItems = new Map<string, Record<string, unknown>>();
   turnItemCalls = 0;
   createThreadGate: Promise<void> | undefined;
+  turnItemGate: Promise<void> | undefined;
   subscribeFailures = 0;
   /** Subscriptions accepted but dropped before any snapshot, like a server that rejects late. */
   dropBeforeSnapshot = 0;
@@ -92,6 +93,7 @@ class FakeT3 {
       },
       turnItem: async (_threadId: string, itemId: string) => {
         this.turnItemCalls += 1;
+        await this.turnItemGate;
         return this.fullItems.get(itemId);
       },
       close: () => {},
@@ -761,5 +763,71 @@ test("the earlier run's text goes into the waiting card from the moment the prom
       .filter((update) => update.sessionUpdate === "tool_call_update" && (update as acp.ToolCallUpdate).content !== undefined)
       .map((update) => ((update as acp.ToolCallUpdate).content![0] as { content: { text: string } }).content.text);
     assert.equal(contents.at(-1), " two\n\nThree four");
+  });
+});
+
+test("a failed dispatch marks the waiting card failed before the prompt reports the error", async () => {
+  const fake = new FakeT3();
+  fake.runs = [{ id: "run-other", status: "running" }];
+  const api = fake.api() as unknown as Record<string, unknown>;
+  api.dispatchMessage = async () => {
+    throw new Error("dispatch boom");
+  };
+  const agent = new T3AcpAgent({}, api as unknown as T3Api);
+  const order: string[] = [];
+  const app = acp.client({ name: "test-editor" });
+  app.onNotification(acp.methods.client.session.update, (context) => {
+    const update = context.params.update as { sessionUpdate: string; status?: string };
+    order.push(`${update.sessionUpdate}:${update.status ?? ""}`);
+  });
+  try {
+    await app.connectWith(agent.app(), async (context) => {
+      await context.request(acp.methods.agent.initialize, { protocolVersion: 1, clientCapabilities: {} });
+      const sessionId = await newSession(context, fake);
+      await assert.rejects(prompt(context, sessionId, "hi"), (error: Error) => {
+        order.push("error");
+        return /dispatch boom/.test(error.message);
+      });
+    });
+  } finally {
+    agent.close();
+  }
+  assert.deepEqual(order, ["tool_call:pending", "tool_call_update:failed", "error"]);
+});
+
+test("a run that starts while a finished prompt still fetches output does not write into its waiting card", async () => {
+  const fake = new FakeT3();
+  let release: () => void = () => {};
+  fake.turnItemGate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await withAgent(fake, async (context, editor) => {
+    const sessionId = await newSession(context, fake);
+    await startThread(context, fake, sessionId);
+    fake.emit({ type: "run.created", payload: { id: "run-phone", status: "running" } });
+    fake.onDispatch = (id) => fake.emit({ type: "run.created", payload: { id: "run-mine", userMessageId: id, status: "queued" } });
+    const finished = prompt(context, sessionId, "after");
+    await waitFor(() => editor.updates.some((update) => update.sessionUpdate === "tool_call"));
+    fake.item("run-phone", { id: "a", type: "assistant_message", text: "earlier" });
+    fake.emit({ type: "run.updated", payload: { id: "run-phone", status: "completed" } });
+    fake.emit({ type: "run.updated", payload: { id: "run-mine", status: "running" } });
+    fake.item("run-mine", { id: "cmd", type: "command_execution", status: "completed", input: "ls", outputOmitted: true });
+    fake.emit({ type: "run.updated", payload: { id: "run-mine", status: "completed" } });
+    await waitFor(() => fake.turnItemCalls === 1);
+    // The prompt has its outcome but still waits on the fetch; a new run starts meanwhile.
+    fake.item("run-new", { id: "b", type: "assistant_message", text: "newer" });
+    release();
+    await finished;
+    const chunks = editor.updates
+      .filter((update) => update.sessionUpdate === "agent_message_chunk")
+      .map((update) => (update as { content: { text: string } }).content.text);
+    assert.deepEqual(chunks, ["newer"]);
+    const queued = editor.updates.filter(
+      (update) => update.sessionUpdate === "tool_call_update" && (update as acp.ToolCallUpdate).toolCallId.startsWith("queued:") && (update as acp.ToolCallUpdate).content !== undefined,
+    );
+    assert.deepEqual(
+      queued.map((update) => ((update as acp.ToolCallUpdate).content![0] as { content: { text: string } }).content.text),
+      ["earlier"],
+    );
   });
 });
