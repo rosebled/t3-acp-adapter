@@ -29,3 +29,7 @@ The adapter signs in to the T3 server on `127.0.0.1:3773` with a pairing credent
 ## Why
 
 T3 is an ACP client for many agents, but it can't act as an ACP agent itself, and adding that to T3 isn't planned ([pingdotgg/t3code#39555](https://github.com/pingdotgg/t3code/issues/39555)).
+
+## License
+
+MIT
