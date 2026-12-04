@@ -366,7 +366,7 @@ export class T3AcpAgent {
     if (this.closed) throw new acp.RequestError(-32603, "The adapter is shutting down.");
     this.sessions.set(sessionId, session);
     info(`session ${sessionId} uses project "${project.title}" (${project.id})`);
-    session.openedAt = Date.now();
+    session.openedAt = performance.now();
     return { sessionId, configOptions: this.configOptions(session) };
   }
 
@@ -396,8 +396,10 @@ export class T3AcpAgent {
   }
 
   private async applyConfigOption(session: SessionState, params: acp.SetSessionConfigOptionRequest): Promise<acp.SetSessionConfigOptionResponse> {
-    if (!session.configChosen && Date.now() - session.openedAt < this.ignoreReplayedChoicesMs) {
-      // Too soon for a person to have opened a menu: the editor is replaying saved choices.
+    const untouched = !session.configChosen && session.threadId === undefined && session.creatingThread === undefined;
+    if (untouched && performance.now() - session.openedAt < this.ignoreReplayedChoicesMs) {
+      // Too soon for a person to have opened a menu, and nothing was sent yet: the editor is
+      // replaying saved choices.
       debug(`ignored replayed choice ${params.configId}=${String(params.value)}`);
       return { configOptions: this.configOptions(session) };
     }
@@ -431,6 +433,8 @@ export class T3AcpAgent {
     } catch (error) {
       // The editor still shows its menus from before this request, which may differ from the
       // optimistic state here, so it is always told what the thread really runs with, then the error.
+      // Settings events from T3 during the wait below update the menus themselves.
+      session.applyingConfig = false;
       this.showApplied(session, "always");
       await session.notifications;
       throw new acp.RequestError(-32603, `T3 did not accept the change: ${describeError(error)}`);

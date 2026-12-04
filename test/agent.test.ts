@@ -1256,3 +1256,18 @@ test("an unchanged session still follows T3's defaults after a replay was ignore
     { ignoreReplayedChoicesMs: 1_000 },
   );
 });
+
+test("a pick made soon after the first prompt is applied, not taken for a replay", async () => {
+  const fake = new FakeT3();
+  await withAgent(
+    fake,
+    async (context) => {
+      const sessionId = await menuSession(fake, context, false);
+      await startThread(context, fake, sessionId);
+      const picked = await setOption(context, sessionId, "mode", "full-access");
+      assert.equal(option(picked.configOptions, "mode")?.currentValue, "full-access");
+      assert.deepEqual(fake.threadCommands, [{ type: "mode", threadId: THREAD, runtimeMode: "full-access" }]);
+    },
+    { ignoreReplayedChoicesMs: 60_000 },
+  );
+});
