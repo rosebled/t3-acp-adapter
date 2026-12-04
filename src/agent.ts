@@ -488,6 +488,8 @@ export class T3AcpAgent {
       return { stopReason: "end_turn" };
     } catch (error) {
       // Mark the waiting card failed before the editor gets the error, as the normal failure path does.
+      // The outcome is set first so events arriving during the flush are mirrored, not buffered and lost.
+      if (active.outcome === undefined) active.outcome = "failed";
       this.closeQueuedCard(session, active, "failed");
       await session.notifications;
       if (error instanceof acp.RequestError) throw error;
@@ -745,6 +747,8 @@ export class T3AcpAgent {
 
   private handleRunEvent(session: SessionState, view: TurnView, type: string, payload: unknown): void {
     if (type === "plan.updated") {
+      // A run the prompt waited behind must not replace the plan of the prompt now running.
+      if (this.waitingPrompt(session, view) !== undefined) return;
       const plan = planFromArtifact(payload);
       if (plan !== undefined) this.notifyUpdate(session, { sessionUpdate: "plan", entries: plan.entries });
       return;
@@ -894,6 +898,7 @@ export class T3AcpAgent {
         return;
       }
       case "todo_list": {
+        if (this.waitingPrompt(session, view) !== undefined) return;
         const plan = planFromTurnItem(item);
         if (plan !== undefined) this.notifyUpdate(session, { sessionUpdate: "plan", entries: plan.entries });
         return;

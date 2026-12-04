@@ -815,8 +815,11 @@ test("a run that starts while a finished prompt still fetches output does not wr
     fake.emit({ type: "run.updated", payload: { id: "run-mine", status: "completed" } });
     await waitFor(() => fake.turnItemCalls === 1);
     // The prompt has its outcome but still waits on the fetch; a new run starts meanwhile.
-    fake.item("run-new", { id: "b", type: "assistant_message", text: "newer" });
-    release();
+    try {
+      fake.item("run-new", { id: "b", type: "assistant_message", text: "newer" });
+    } finally {
+      release();
+    }
     await finished;
     const chunks = editor.updates
       .filter((update) => update.sessionUpdate === "agent_message_chunk")
@@ -829,5 +832,26 @@ test("a run that starts while a finished prompt still fetches output does not wr
       queued.map((update) => ((update as acp.ToolCallUpdate).content![0] as { content: { text: string } }).content.text),
       ["earlier"],
     );
+  });
+});
+
+test("a plan from the run a prompt waited behind does not replace the prompt's own plan", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context, editor) => {
+    const sessionId = await newSession(context, fake);
+    await startThread(context, fake, sessionId);
+    fake.emit({ type: "run.created", payload: { id: "run-phone", status: "running" } });
+    fake.onDispatch = (id) => fake.emit({ type: "run.created", payload: { id: "run-mine", userMessageId: id, status: "queued" } });
+    const finished = prompt(context, sessionId, "after");
+    await waitFor(() => editor.updates.some((update) => update.sessionUpdate === "tool_call"));
+    fake.emit({ type: "run.updated", payload: { id: "run-phone", status: "completed" } });
+    fake.emit({ type: "run.updated", payload: { id: "run-mine", status: "running" } });
+    fake.item("run-phone", { id: "todo", type: "todo_list", steps: [{ text: "old step", status: "pending" }] });
+    fake.emit({ type: "plan.updated", runId: "run-phone", payload: { runId: "run-phone", kind: "todo_list", steps: [{ text: "old", status: "pending" }] } });
+    fake.item("run-mine", { id: "mine", type: "todo_list", steps: [{ text: "my step", status: "pending" }] });
+    fake.emit({ type: "run.updated", payload: { id: "run-mine", status: "completed" } });
+    await finished;
+    const plans = editor.updates.filter((update) => update.sessionUpdate === "plan") as Array<{ entries: Array<{ content: string }> }>;
+    assert.deepEqual(plans.map((plan) => plan.entries.map((entry) => entry.content)), [["my step"]]);
   });
 });
