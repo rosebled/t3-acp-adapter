@@ -4,6 +4,7 @@ import path from "node:path";
 
 import { debug, describeError, info } from "../log.js";
 import type { ServerAuth } from "./auth.js";
+import type { T3Provider } from "./models.js";
 import { T3RpcSocket, type RpcStream } from "./socket.js";
 
 export interface ModelSelection {
@@ -280,7 +281,32 @@ export class T3Client {
   }
 
   async settings(): Promise<T3Settings> {
-    const config = await this.rpc<{ settings?: T3Settings }>("server.getConfig", {});
-    return config?.settings ?? {};
+    return (await this.config()).settings;
+  }
+
+  /** Settings plus the provider instances (accounts) and their models, in one call. */
+  async config(): Promise<{ settings: T3Settings; providers: T3Provider[] }> {
+    const config = await this.rpc<{ settings?: T3Settings; providers?: unknown }>("server.getConfig", {});
+    const providers = Array.isArray(config?.providers)
+      ? (config.providers as unknown[]).filter(
+          (provider): provider is T3Provider =>
+            typeof provider === "object" && provider !== null && typeof (provider as { instanceId?: unknown }).instanceId === "string",
+        )
+      : [];
+    return { settings: config?.settings ?? {}, providers };
+  }
+
+  async setThreadModel(threadId: string, modelSelection: ModelSelection): Promise<void> {
+    await this.dispatch({ type: "thread.model-selection.set", commandId: randomUUID(), threadId, modelSelection });
+  }
+
+  async setThreadRuntimeMode(threadId: string, runtimeMode: string): Promise<void> {
+    await this.dispatch({
+      type: "thread.runtime-mode.set",
+      commandId: randomUUID(),
+      threadId,
+      runtimeMode,
+      createdAt: new Date().toISOString(),
+    });
   }
 }

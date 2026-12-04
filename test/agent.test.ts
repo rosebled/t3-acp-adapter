@@ -38,13 +38,21 @@ class FakeT3 {
   projectDefault: Record<string, unknown> | null = null;
   settings: Record<string, unknown> = { defaultModelSelection: { instanceId: "claudeAgent", model: "test-model" } };
   readonly created: Array<Record<string, unknown>> = [];
+  providers: Array<Record<string, unknown>> = [];
+  readonly threadCommands: Array<Record<string, unknown>> = [];
 
   api(): T3Api {
     return {
       projects: async () => [
         { id: "project-1", title: "Project", workspaceRoot: this.workspace, defaultModelSelection: this.projectDefault },
       ],
-      settings: async () => this.settings,
+      config: async () => ({ settings: this.settings, providers: this.providers }),
+      setThreadModel: async (threadId: string, modelSelection: unknown) => {
+        this.threadCommands.push({ type: "model", threadId, modelSelection });
+      },
+      setThreadRuntimeMode: async (threadId: string, runtimeMode: string) => {
+        this.threadCommands.push({ type: "mode", threadId, runtimeMode });
+      },
       createThread: async (input: Record<string, unknown>) => {
         this.created.push(input);
         await this.createThreadGate;
@@ -853,5 +861,177 @@ test("a plan from the run a prompt waited behind does not replace the prompt's o
     await finished;
     const plans = editor.updates.filter((update) => update.sessionUpdate === "plan") as Array<{ entries: Array<{ content: string }> }>;
     assert.deepEqual(plans.map((plan) => plan.entries.map((entry) => entry.content)), [["my step"]]);
+  });
+});
+
+const effort = (options: string[], current?: string) => ({
+  id: "effort",
+  label: "Reasoning",
+  type: "select",
+  options: options.map((id) => ({ id, label: id.toUpperCase(), ...(id === "medium" ? { isDefault: true } : {}) })),
+  ...(current === undefined ? {} : { currentValue: current }),
+});
+
+function menuProviders(): Array<Record<string, unknown>> {
+  return [
+    {
+      instanceId: "claudeAgent",
+      displayName: "Claude",
+      enabled: true,
+      status: "ready",
+      models: [
+        { slug: "opus", name: "Opus", capabilities: { optionDescriptors: [effort(["low", "medium", "high", "xhigh"])] } },
+        { slug: "sonnet", name: "Sonnet", capabilities: { optionDescriptors: [effort(["low", "medium", "high"])] } },
+      ],
+    },
+    {
+      instanceId: "claudeAgentExtra",
+      displayName: "Claude Extra",
+      enabled: true,
+      status: "ready",
+      models: [{ slug: "opus", name: "Opus", capabilities: { optionDescriptors: [effort(["low", "medium", "high", "xhigh"])] } }],
+    },
+    {
+      instanceId: "opencode",
+      displayName: "OpenCode",
+      enabled: true,
+      status: "ready",
+      supportedRuntimeModes: ["approval-required", "full-access"],
+      models: [{ slug: "opencode-go/flash", name: "Flash", subProvider: "OpenCode Go", capabilities: { optionDescriptors: [] } }],
+    },
+    { instanceId: "cursor", displayName: "Cursor", enabled: false, status: "disabled", models: [{ slug: "x" }] },
+  ];
+}
+
+function option(options: acp.SessionConfigOption[] | null | undefined, id: string): (acp.SessionConfigOption & { type: "select" }) | undefined {
+  return options?.find((candidate) => candidate.id === id) as (acp.SessionConfigOption & { type: "select" }) | undefined;
+}
+
+test("a new session offers model, approval and reasoning menus built from T3's providers", async () => {
+  const fake = new FakeT3();
+  fake.providers = menuProviders();
+  fake.settings = { defaultModelSelection: { instanceId: "claudeAgentExtra", model: "opus" }, defaultRuntimeMode: "auto" };
+  await withAgent(fake, async (context) => {
+    const session = await context.request(acp.methods.agent.session.new, { cwd: fake.workspace, mcpServers: [] });
+    const model = option(session.configOptions, "model")!;
+    assert.equal(model.category, "model");
+    assert.equal(model.currentValue, "claudeAgentExtra::opus");
+    assert.deepEqual(
+      (model.options as acp.SessionConfigSelectGroup[]).map((group) => [group.name, group.options.map((choice) => choice.value)]),
+      [
+        ["Claude", ["claudeAgent::opus", "claudeAgent::sonnet"]],
+        ["Claude Extra", ["claudeAgentExtra::opus"]],
+        ["OpenCode", ["opencode::opencode-go/flash"]],
+      ],
+      "disabled providers are left out",
+    );
+    assert.deepEqual(
+      (model.options as acp.SessionConfigSelectGroup[]).flatMap((group) => group.options.map((choice) => choice.name)),
+      ["Opus · Claude", "Sonnet", "Opus · Claude Extra", "Flash"],
+      "a model two accounts offer names its account",
+    );
+    assert.equal(option(session.configOptions, "mode")?.currentValue, "auto");
+    const reasoning = option(session.configOptions, "effort")!;
+    assert.equal(reasoning.category, "thought_level");
+    assert.equal(reasoning.currentValue, "medium", "the model's default effort");
+  });
+});
+
+test("choices made before the first prompt create the thread with them", async () => {
+  const fake = new FakeT3();
+  fake.providers = menuProviders();
+  fake.settings = { defaultModelSelection: { instanceId: "claudeAgent", model: "opus" }, defaultRuntimeMode: "auto" };
+  await withAgent(fake, async (context) => {
+    const sessionId = await newSession(context, fake);
+    await context.request(acp.methods.agent.session.setConfigOption, { sessionId, configId: "effort", value: "xhigh" });
+    await context.request(acp.methods.agent.session.setConfigOption, { sessionId, configId: "model", value: "claudeAgentExtra::opus" });
+    const response = await context.request(acp.methods.agent.session.setConfigOption, { sessionId, configId: "mode", value: "approval-required" });
+    assert.equal(option(response.configOptions, "effort")?.currentValue, "xhigh", "effort carries over to a model that offers it");
+    await startThread(context, fake, sessionId);
+    assert.deepEqual(fake.created[0]?.modelSelection, { instanceId: "claudeAgentExtra", model: "opus", options: [{ id: "effort", value: "xhigh" }] });
+    assert.equal(fake.created[0]?.runtimeMode, "approval-required");
+    assert.deepEqual(fake.threadCommands, [], "nothing to change on a thread created with the choices");
+  });
+});
+
+test("choices made after the first prompt change the T3 thread", async () => {
+  const fake = new FakeT3();
+  fake.providers = menuProviders();
+  fake.settings = { defaultModelSelection: { instanceId: "claudeAgent", model: "opus" }, defaultRuntimeMode: "auto" };
+  await withAgent(fake, async (context) => {
+    const sessionId = await newSession(context, fake);
+    await startThread(context, fake, sessionId);
+    const response = await context.request(acp.methods.agent.session.setConfigOption, { sessionId, configId: "model", value: "opencode::opencode-go/flash" });
+    assert.equal(option(response.configOptions, "effort"), undefined, "no reasoning menu for a model without one");
+    assert.equal(option(response.configOptions, "mode")?.currentValue, "approval-required", "auto is not offered by OpenCode, so the safer mode is used");
+    assert.deepEqual(
+      (option(response.configOptions, "mode")!.options as acp.SessionConfigSelectOption[]).map((choice) => choice.value),
+      ["approval-required", "full-access"],
+    );
+    assert.deepEqual(fake.threadCommands, [
+      { type: "model", threadId: THREAD, modelSelection: { instanceId: "opencode", model: "opencode-go/flash" } },
+      { type: "mode", threadId: THREAD, runtimeMode: "approval-required" },
+    ]);
+  });
+});
+
+test("unknown models and reasoning levels are refused without changing anything", async () => {
+  const fake = new FakeT3();
+  fake.providers = menuProviders();
+  fake.settings = { defaultModelSelection: { instanceId: "claudeAgent", model: "sonnet" } };
+  await withAgent(fake, async (context) => {
+    const sessionId = await newSession(context, fake);
+    await assert.rejects(context.request(acp.methods.agent.session.setConfigOption, { sessionId, configId: "model", value: "cursor::x" }), /no usable model/);
+    await assert.rejects(context.request(acp.methods.agent.session.setConfigOption, { sessionId, configId: "effort", value: "xhigh" }), /no reasoning level/);
+    await assert.rejects(context.request(acp.methods.agent.session.setConfigOption, { sessionId, configId: "mode", value: "yolo" }), /Unknown approval mode/);
+    await startThread(context, fake, sessionId);
+    assert.deepEqual(fake.created[0]?.modelSelection, { instanceId: "claudeAgent", model: "sonnet" });
+  });
+});
+
+test("a model or mode change made in T3 updates the editor's menus", async () => {
+  const fake = new FakeT3();
+  fake.providers = menuProviders();
+  fake.settings = { defaultModelSelection: { instanceId: "claudeAgent", model: "opus" }, defaultRuntimeMode: "auto" };
+  await withAgent(fake, async (context, editor) => {
+    const sessionId = await newSession(context, fake);
+    await startThread(context, fake, sessionId);
+    fake.emit({
+      type: "thread.model-selection-updated",
+      payload: { id: THREAD, modelSelection: { instanceId: "claudeAgent", model: "sonnet" }, runtimeMode: "full-access" },
+    });
+    await waitFor(() => editor.updates.some((update) => update.sessionUpdate === "config_option_update"));
+    const update = editor.updates.find((candidate) => candidate.sessionUpdate === "config_option_update") as acp.ConfigOptionUpdate;
+    assert.equal(option(update.configOptions, "model")?.currentValue, "claudeAgent::sonnet");
+    assert.equal(option(update.configOptions, "mode")?.currentValue, "full-access");
+  });
+});
+
+test("a model T3 no longer offers still shows as the current choice", async () => {
+  const fake = new FakeT3();
+  fake.providers = menuProviders();
+  fake.settings = { defaultModelSelection: { instanceId: "cursor", model: "x" } };
+  await withAgent(fake, async (context) => {
+    const session = await context.request(acp.methods.agent.session.new, { cwd: fake.workspace, mcpServers: [] });
+    const model = option(session.configOptions, "model")!;
+    assert.equal(model.currentValue, "cursor::x");
+    assert.equal((model.options as acp.SessionConfigSelectGroup[])[0]?.name, "Current");
+  });
+});
+
+test("the first prompt follows T3's defaults unless a menu was used", async () => {
+  const fake = new FakeT3();
+  fake.providers = menuProviders();
+  fake.settings = { defaultModelSelection: { instanceId: "claudeAgent", model: "opus" } };
+  await withAgent(fake, async (context, editor) => {
+    const untouched = await newSession(context, fake);
+    const touched = await newSession(context, fake);
+    await context.request(acp.methods.agent.session.setConfigOption, { sessionId: touched, configId: "effort", value: "high" });
+    fake.settings = { defaultModelSelection: { instanceId: "claudeAgentExtra", model: "opus" } };
+    await startThread(context, fake, untouched);
+    await startThread(context, fake, touched);
+    assert.deepEqual(fake.created[0]?.modelSelection, { instanceId: "claudeAgentExtra", model: "opus" });
+    assert.deepEqual(fake.created[1]?.modelSelection, { instanceId: "claudeAgent", model: "opus", options: [{ id: "effort", value: "high" }] });
+    assert.ok(editor.updates.some((update) => update.sessionUpdate === "config_option_update"), "the untouched panel's menus follow the new default");
   });
 });

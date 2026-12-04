@@ -28,7 +28,7 @@ npm test
 }
 ```
 
-A new editor session creates a T3 thread in the project whose folder contains the editor's workspace, then streams replies, thinking, tool calls, file edits and approval prompts from T3 into the editor. Pass `--provider <instanceId> --model <id>` to override the project's default model. The adapter pairs with the local T3 server (`http://127.0.0.1:3773`) using least-privilege scopes, saves the credential in `~/.config/t3-acp-adapter/credentials.json` (mode 0600) and re-pairs when the server rejects it; set `T3_ACP_ADAPTER_SERVER_URL` or `T3_ACP_ADAPTER_CLI` to use another server or CLI. `npm run smoke` runs an end-to-end check against a real local server and archives the thread it creates.
+A new editor session creates a T3 thread in the project whose folder contains the editor's workspace, then streams replies, thinking, tool calls, file edits and approval prompts from T3 into the editor. The editor's toolbar offers T3's models (grouped by account), approval mode and reasoning level; a choice made before the first prompt sets up the thread, and later choices change it. Changes made to the thread in T3 show up in the editor too. Without a choice, a session follows the project's defaults in T3. Pass `--provider <instanceId> --model <id>` to override the project's default model. The adapter pairs with the local T3 server (`http://127.0.0.1:3773`) using least-privilege scopes, saves the credential in `~/.config/t3-acp-adapter/credentials.json` (mode 0600) and re-pairs when the server rejects it; set `T3_ACP_ADAPTER_SERVER_URL` or `T3_ACP_ADAPTER_CLI` to use another server or CLI. `npm run smoke` runs an end-to-end check against a real local server and archives the thread it creates.
 
 ## Not done yet
 

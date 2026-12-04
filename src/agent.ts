@@ -18,6 +18,17 @@ import {
   type T3TurnItem,
   type ToolCallDescriptor,
 } from "./t3/map.js";
+import {
+  EFFORT_CONFIG_ID,
+  MODEL_CONFIG_ID,
+  MODE_CONFIG_ID,
+  RUNTIME_MODES,
+  buildConfigOptions,
+  normalizeMode,
+  withEffort,
+  withModel,
+  type T3Provider,
+} from "./t3/models.js";
 import type { RpcStream } from "./t3/socket.js";
 
 type RunOutcome = "completed" | "failed" | "cancelled";
@@ -26,7 +37,9 @@ type RunOutcome = "completed" | "failed" | "cancelled";
 export type T3Api = Pick<
   T3Client,
   | "projects"
-  | "settings"
+  | "config"
+  | "setThreadModel"
+  | "setThreadRuntimeMode"
   | "createThread"
   | "subscribeThread"
   | "dispatchMessage"
@@ -127,6 +140,12 @@ interface SessionState {
   creatingThread: Promise<string> | undefined;
   readonly cwd: string;
   readonly project: T3Project;
+  /** The model, effort and approval mode the editor's menus show and the thread runs with. */
+  selection: ModelSelection;
+  runtimeMode: string;
+  providers: T3Provider[];
+  /** Set once the editor picks from a menu; until then the first prompt follows T3's current defaults. */
+  configChosen: boolean;
   /** Connection-scoped, so updates can reach the editor between prompts too. */
   readonly client: acp.AgentContext;
   active: TurnView | undefined;
@@ -203,7 +222,6 @@ function readSavedFile(filePath: string): string | undefined {
   }
 }
 
-const RUNTIME_MODES = new Set(["approval-required", "auto-accept-edits", "auto", "full-access"]);
 
 interface ProjectOverrides {
   readonly defaultModelSelection?: unknown;
@@ -247,6 +265,7 @@ export class T3AcpAgent {
     app.onRequest(acp.methods.agent.initialize, (context) => this.initialize(context.params));
     app.onRequest(acp.methods.agent.session.new, (context) => this.newSession(context.params, context.client));
     app.onRequest(acp.methods.agent.session.prompt, (context) => this.prompt(context.params));
+    app.onRequest(acp.methods.agent.session.setConfigOption, (context) => this.setConfigOption(context.params));
     app.onNotification(acp.methods.agent.session.cancel, (context) => this.cancel(context.params));
     return app;
   }
@@ -285,9 +304,9 @@ export class T3AcpAgent {
         `No T3 project contains ${cwd}. Add this folder as a project in T3 Code, then start a new session.`,
       );
     }
-    // Fail now, not at the first prompt, when T3 has no model to start a thread with.
-    const settings = await this.client.settings();
-    await this.resolveModelSelection(projectOverrides(project, settings), settings);
+    // Fails now, not at the first prompt, when T3 has no model to start a thread with.
+    const { settings, providers } = await this.client.config();
+    const defaults = await this.resolveDefaults(project, settings, providers);
     const sessionId = randomUUID();
     const session: SessionState = {
       sessionId,
@@ -295,6 +314,10 @@ export class T3AcpAgent {
       creatingThread: undefined,
       cwd,
       project,
+      selection: defaults.selection,
+      runtimeMode: defaults.runtimeMode,
+      providers,
+      configChosen: false,
       client,
       active: undefined,
       mirrors: new Map(),
@@ -317,7 +340,88 @@ export class T3AcpAgent {
     if (this.closed) throw new acp.RequestError(-32603, "The adapter is shutting down.");
     this.sessions.set(sessionId, session);
     info(`session ${sessionId} uses project "${project.title}" (${project.id})`);
-    return { sessionId };
+    return { sessionId, configOptions: this.configOptions(session) };
+  }
+
+  /** The project's default model and approval mode, the way T3 picks them for a new thread. */
+  private async resolveDefaults(
+    project: T3Project,
+    settings: T3Settings,
+    providers: T3Provider[],
+  ): Promise<{ selection: ModelSelection; runtimeMode: string }> {
+    const overrides = projectOverrides(project, settings);
+    const selection = await this.resolveModelSelection(overrides, settings);
+    const mode = [overrides.defaultRuntimeMode, settings.defaultRuntimeMode]
+      .find((candidate): candidate is string => typeof candidate === "string" && RUNTIME_MODES.has(candidate)) ?? "full-access";
+    return { selection, runtimeMode: normalizeMode(providers, selection, mode) };
+  }
+
+  private configOptions(session: SessionState): acp.SessionConfigOption[] {
+    return buildConfigOptions(session.providers, session.selection, session.runtimeMode);
+  }
+
+  private async setConfigOption(params: acp.SetSessionConfigOptionRequest): Promise<acp.SetSessionConfigOptionResponse> {
+    const session = this.sessions.get(params.sessionId);
+    if (session === undefined) throw new acp.RequestError(-32602, `Unknown session ${params.sessionId}.`);
+    if (typeof params.value !== "string") throw new acp.RequestError(-32602, `${params.configId} takes a choice, not a switch.`);
+    const previous = { selection: session.selection, runtimeMode: session.runtimeMode };
+    if (params.configId === MODEL_CONFIG_ID) {
+      const selection = withModel(session.providers, session.selection, params.value);
+      if (selection === undefined) throw new acp.RequestError(-32602, `T3 has no usable model ${params.value}.`);
+      session.selection = selection;
+      session.runtimeMode = normalizeMode(session.providers, selection, session.runtimeMode);
+    } else if (params.configId === EFFORT_CONFIG_ID) {
+      const selection = withEffort(session.providers, session.selection, params.value);
+      if (selection === undefined) throw new acp.RequestError(-32602, `This model has no reasoning level ${params.value}.`);
+      session.selection = selection;
+    } else if (params.configId === MODE_CONFIG_ID) {
+      if (!RUNTIME_MODES.has(params.value)) throw new acp.RequestError(-32602, `Unknown approval mode ${params.value}.`);
+      session.runtimeMode = normalizeMode(session.providers, session.selection, params.value);
+    } else {
+      throw new acp.RequestError(-32602, `Unknown option ${params.configId}.`);
+    }
+    session.configChosen = true;
+    try {
+      // A thread being created read the old choices; apply the new ones once it exists.
+      if (session.creatingThread !== undefined) await session.creatingThread.catch(() => undefined);
+      await this.applyToThread(session, previous);
+    } catch (error) {
+      session.selection = previous.selection;
+      session.runtimeMode = previous.runtimeMode;
+      throw new acp.RequestError(-32603, `T3 did not accept the change: ${describeError(error)}`);
+    }
+    return { configOptions: this.configOptions(session) };
+  }
+
+  /** Sends changed choices to the session's thread; before the first prompt they wait for its creation. */
+  private async applyToThread(session: SessionState, previous: { selection: ModelSelection; runtimeMode: string }): Promise<void> {
+    const threadId = session.threadId;
+    if (threadId === undefined) return;
+    if (JSON.stringify(previous.selection) !== JSON.stringify(session.selection)) {
+      await this.client.setThreadModel(threadId, session.selection);
+    }
+    if (previous.runtimeMode !== session.runtimeMode) {
+      await this.client.setThreadRuntimeMode(threadId, session.runtimeMode);
+    }
+  }
+
+  /** Keeps the editor's menus in step when the thread's model or mode changes in T3 itself. */
+  private trackThreadSettings(session: SessionState, event: Record<string, unknown>): void {
+    const type = event.type;
+    if (type !== "thread.model-selection-updated" && type !== "thread.runtime-mode-updated" && type !== "thread.provider-switched") return;
+    const thread = event.payload;
+    if (!isObject(thread)) return;
+    let changed = false;
+    const selection = modelSelectionFrom(thread.modelSelection);
+    if (selection !== undefined && JSON.stringify(selection) !== JSON.stringify(session.selection)) {
+      session.selection = selection;
+      changed = true;
+    }
+    if (typeof thread.runtimeMode === "string" && RUNTIME_MODES.has(thread.runtimeMode) && thread.runtimeMode !== session.runtimeMode) {
+      session.runtimeMode = thread.runtimeMode;
+      changed = true;
+    }
+    if (changed) this.notifyUpdate(session, { sessionUpdate: "config_option_update", configOptions: this.configOptions(session) });
   }
 
   /** Creates the session's T3 thread with the project's current defaults and starts watching it. */
@@ -330,16 +434,25 @@ export class T3AcpAgent {
   }
 
   private async createThreadFor(session: SessionState): Promise<string> {
-    const settings = await this.client.settings();
-    const overrides = projectOverrides(session.project, settings);
-    const modelSelection = await this.resolveModelSelection(overrides, settings);
-    const runtimeMode = [overrides.defaultRuntimeMode, settings.defaultRuntimeMode]
-      .find((mode): mode is string => typeof mode === "string" && RUNTIME_MODES.has(mode)) ?? "full-access";
+    if (!session.configChosen) {
+      // Nothing picked in the editor: follow T3's defaults as they are now, not when the panel opened.
+      const { settings, providers } = await this.client.config();
+      const defaults = await this.resolveDefaults(session.project, settings, providers);
+      session.providers = providers;
+      if (
+        !session.configChosen &&
+        (JSON.stringify(defaults.selection) !== JSON.stringify(session.selection) || defaults.runtimeMode !== session.runtimeMode)
+      ) {
+        session.selection = defaults.selection;
+        session.runtimeMode = defaults.runtimeMode;
+        this.notifyUpdate(session, { sessionUpdate: "config_option_update", configOptions: this.configOptions(session) });
+      }
+    }
     const threadId = await this.client.createThread({
       projectId: session.project.id,
       title: path.basename(session.cwd) || "ACP session",
-      modelSelection,
-      runtimeMode,
+      modelSelection: session.selection,
+      runtimeMode: session.runtimeMode,
       interactionMode: "default",
     });
     // The editor may have gone away while the thread was being created.
@@ -565,6 +678,7 @@ export class T3AcpAgent {
       }
       if (value.kind === "event" && isObject(value.event)) {
         this.trackRun(session, value.event);
+        this.trackThreadSettings(session, value.event);
         const active = session.active;
         if (active !== undefined && active.outcome === undefined && !this.belongsToMirror(session, active, value.event)) {
           this.handleEvent(session, active, value.event);
