@@ -12,6 +12,7 @@ import {
   describeToolItem,
   planFromArtifact,
   planFromTurnItem,
+  promptFromBlocks,
   toolCallIdFor,
   type T3TurnItem,
   type ToolCallDescriptor,
@@ -119,14 +120,6 @@ function terminalOutcome(status: unknown): RunOutcome | undefined {
   }
 }
 
-function promptText(blocks: ReadonlyArray<acp.ContentBlock>): string {
-  const parts: string[] = [];
-  for (const block of blocks) {
-    if (block.type === "text") parts.push(block.text);
-  }
-  return parts.join("\n");
-}
-
 function modelSelectionFrom(value: unknown): ModelSelection | undefined {
   if (!isObject(value)) return undefined;
   if (typeof value.instanceId !== "string" || typeof value.model !== "string") return undefined;
@@ -158,7 +151,7 @@ export class T3AcpAgent {
     return {
       protocolVersion: 1,
       agentCapabilities: {
-        promptCapabilities: { image: false, audio: false, embeddedContext: false },
+        promptCapabilities: { image: false, audio: false, embeddedContext: true },
       },
       agentInfo: { name: "t3-acp-adapter", version: "0.1.0" },
     };
@@ -243,7 +236,7 @@ export class T3AcpAgent {
     if (session.active !== undefined) {
       throw new acp.RequestError(-32603, "A T3 run is already active in this session.");
     }
-    const text = promptText(params.prompt);
+    const text = promptFromBlocks(params.prompt);
     if (text.trim().length === 0) {
       throw new acp.RequestError(-32602, "The prompt contains no text.");
     }

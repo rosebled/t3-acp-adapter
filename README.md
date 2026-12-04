@@ -6,7 +6,7 @@ Use [T3 Code](https://github.com/pingdotgg/t3code) threads from any editor that 
 
 `t3-acp-adapter` is a small adapter that the editor starts as an ACP agent. It forwards prompts, replies, tool calls and permission prompts between the editor's agent panel and your local T3 server, so the same thread stays live in T3's web and mobile apps.
 
-> **Status:** early. Works for chatting with T3 threads from the editor: streaming replies, thinking, tool calls, file edits as diffs, approval prompts and cancel. Resuming existing threads, model pickers and subagents are not done yet.
+> **Status:** early. Works for chatting with T3 threads from the editor: streaming replies, thinking, tool calls, file edits as diffs, approval prompts, cancel, and @-mentions of files, symbols, selections and other context. Resuming existing threads, model pickers and subagents are not done yet.
 
 ## Usage
 

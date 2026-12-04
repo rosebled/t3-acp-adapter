@@ -370,3 +370,70 @@ export class DeltaTracker {
     return this.text;
   }
 }
+
+/**
+ * How a mention reads in T3's message: a backticked path with its line range or symbol,
+ * or the URI itself for anything that isn't a file.
+ */
+export function mentionLabel(uri: string, name?: string | null): string {
+  let url: URL;
+  try {
+    url = new URL(uri);
+  } catch {
+    return name ?? uri;
+  }
+  const lines = /^L(\d+)(?::(\d+))?$/.exec(url.hash.slice(1));
+  const range = lines === null ? "" : lines[2] === undefined || lines[2] === lines[1] ? ` (line ${lines[1]})` : ` (lines ${lines[1]}-${lines[2]})`;
+  if (url.protocol === "file:") {
+    const symbol = url.searchParams.get("symbol");
+    return `\`${decodeURIComponent(url.pathname)}\`${symbol === null ? "" : ` (symbol \`${symbol}\`)`}${range}`;
+  }
+  if (url.protocol === "zed:" && url.pathname.endsWith("/untitled-buffer")) return `a selection from an unsaved tab${range}`;
+  return uri;
+}
+
+function fenced(text: string): string {
+  const longestRun = Math.max(2, ...[...text.matchAll(/`+/g)].map((match) => match[0].length));
+  const fence = "`".repeat(longestRun + 1);
+  return `${fence}\n${text}${text.endsWith("\n") ? "" : "\n"}${fence}`;
+}
+
+/**
+ * Flattens an ACP prompt into T3 message text. Editors split text around mentions, so text
+ * blocks join without separators. Whole files become paths (the agent reads them itself);
+ * selections, symbols and other embedded context keep their text.
+ */
+export function promptFromBlocks(blocks: ReadonlyArray<acp.ContentBlock>): string {
+  let text = "";
+  for (const block of blocks) {
+    switch (block.type) {
+      case "text":
+        text += block.text;
+        break;
+      case "resource_link":
+        text += mentionLabel(block.uri, block.name);
+        break;
+      case "resource": {
+        const resource = block.resource;
+        const label = mentionLabel(resource.uri);
+        let wholeFile = false;
+        try {
+          const url = new URL(resource.uri);
+          wholeFile = url.protocol === "file:" && url.hash === "" && !url.searchParams.has("symbol");
+        } catch {
+          wholeFile = false;
+        }
+        if (wholeFile || !("text" in resource) || typeof resource.text !== "string") {
+          text += label;
+        } else {
+          text += `${label}:\n${fenced(resource.text)}\n`;
+        }
+        break;
+      }
+      default:
+        // Images and audio aren't advertised, so editors shouldn't send them.
+        break;
+    }
+  }
+  return text;
+}

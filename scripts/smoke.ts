@@ -6,6 +6,7 @@
  */
 import { spawn } from "node:child_process";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 
 import * as acp from "@agentclientprotocol/sdk";
 
@@ -13,6 +14,7 @@ import { ServerAuth } from "../src/t3/auth.js";
 import { T3Client } from "../src/t3/client.js";
 
 const cwd = process.env.T3_ACP_ADAPTER_SMOKE_CWD ?? process.cwd();
+const mention = process.env.T3_ACP_ADAPTER_SMOKE_MENTION;
 const prompt = process.env.T3_ACP_ADAPTER_SMOKE_PROMPT ?? "Reply with just the word pong. Do not use any tools.";
 
 function write(line: string): void {
@@ -133,7 +135,12 @@ async function main(): Promise<void> {
       }
       const result = await context.request(acp.methods.agent.session.prompt, {
         sessionId: session.sessionId,
-        prompt: [{ type: "text", text: prompt }],
+        prompt: [
+          { type: "text", text: prompt },
+          ...(mention === undefined
+            ? []
+            : [{ type: "resource_link" as const, uri: pathToFileURL(mention).href, name: path.basename(mention) }]),
+        ],
       });
       write(`stopReason: ${result.stopReason} after ${Date.now() - started} ms`);
     });

@@ -7,6 +7,8 @@ import {
   DeltaTracker,
   approvalOptions,
   diffHunks,
+  mentionLabel,
+  promptFromBlocks,
   describeToolItem,
   planFromArtifact,
   planFromTurnItem,
@@ -225,4 +227,25 @@ test("diff parsing uses hunk line counts and refuses multi-file diffs", () => {
 test("diff parsing accepts git's extended headers for a new file", () => {
   const diff = ["diff --git a/a.ts b/a.ts", "new file mode 100644", "index 0000000..e69de29", "--- /dev/null", "+++ b/a.ts", "@@ -0,0 +1,1 @@", "+hello"].join("\n");
   assert.deepEqual(diffHunks(diff), [{ oldText: "", newText: "hello" }]);
+});
+
+test("mentions become paths, and selections keep their text", () => {
+  const prompt = promptFromBlocks([
+    { type: "text", text: "Fix " },
+    { type: "resource_link", uri: "file:///Users/me/Projects/zed/src/my%20file.rs", name: "my file.rs" },
+    { type: "text", text: " using " },
+    {
+      type: "resource",
+      resource: { uri: "file:///Users/me/Projects/zed/src/lib.rs?symbol=parse#L10:20", text: "fn parse() {}" },
+    },
+    { type: "text", text: " and this:\n" },
+    { type: "resource", resource: { uri: "zed:///agent/untitled-buffer#L3:3", text: "a ```fenced``` note" } },
+    { type: "resource", resource: { uri: "file:///Users/me/whole.rs", text: "lots of code" } },
+  ]);
+  assert.equal(
+    prompt,
+    "Fix `/Users/me/Projects/zed/src/my file.rs` using `/Users/me/Projects/zed/src/lib.rs` (symbol `parse`) (lines 10-20):\n```\nfn parse() {}\n```\n and this:\n" +
+      "a selection from an unsaved tab (line 3):\n````\na ```fenced``` note\n````\n`/Users/me/whole.rs`",
+  );
+  assert.equal(mentionLabel("https://example.com/page"), "https://example.com/page");
 });
