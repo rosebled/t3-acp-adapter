@@ -43,6 +43,18 @@ test("a finished command with a non-zero exit code is failed", () => {
   assert.equal(tool?.status, "failed");
 });
 
+test("a command that never ran is a failed plain card, and an empty output is left out", () => {
+  const declined = describeToolItem(
+    { id: "c2", type: "command_execution", status: "failed", input: "rm -rf build", toolNonExecutionKind: "permission-rule" },
+    cwd,
+  );
+  assert.equal(declined?.kind, "other");
+  assert.equal(declined?.status, "failed");
+  assert.equal(declined?.title, "Not run: rm -rf build");
+  const pending = describeToolItem({ id: "c3", type: "command_execution", status: "running", input: "make" }, cwd);
+  assert.equal(pending?.rawOutput, undefined);
+});
+
 test("maps a file change with old and new text to an edit diff", () => {
   const tool = describeToolItem(
     {

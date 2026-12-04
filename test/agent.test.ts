@@ -1,0 +1,584 @@
+import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+
+import * as acp from "@agentclientprotocol/sdk";
+
+import { T3AcpAgent, type T3Api } from "../src/agent.js";
+import type { RpcStream } from "../src/t3/socket.js";
+
+const THREAD = "thread-1";
+
+interface Subscription {
+  readonly onValues: (values: ReadonlyArray<unknown>) => void;
+  readonly fail: (error: Error) => void;
+  interrupted: boolean;
+}
+
+/** A scripted T3 server: tests push thread events and react to dispatched commands. */
+class FakeT3 {
+  readonly workspace = mkdtempSync(path.join(os.tmpdir(), "t3-acp-agent-test-"));
+  readonly subscriptions: Subscription[] = [];
+  readonly dispatched: Array<{ messageId: string; queue: boolean; text: string }> = [];
+  readonly responses: Array<{ requestId: string; decision: string }> = [];
+  readonly cancelledQueued: string[] = [];
+  runs: Array<Record<string, unknown>> = [];
+  turnItems: Array<Record<string, unknown>> = [];
+  readonly fullItems = new Map<string, Record<string, unknown>>();
+  turnItemCalls = 0;
+  createThreadGate: Promise<void> | undefined;
+  subscribeFailures = 0;
+  /** Subscriptions accepted but dropped before any snapshot, like a server that rejects late. */
+  dropBeforeSnapshot = 0;
+  holdSnapshot = false;
+  onDispatch: (messageId: string, queue: boolean) => void = () => {};
+
+  api(): T3Api {
+    return {
+      projects: async () => [{ id: "project-1", title: "Project", workspaceRoot: this.workspace }],
+      settings: async () => ({ defaultModelSelection: { instanceId: "claudeAgent", model: "test-model" } }),
+      createThread: async () => {
+        await this.createThreadGate;
+        return THREAD;
+      },
+      subscribeThread: async (_threadId: string, onValues: (values: ReadonlyArray<unknown>) => void): Promise<RpcStream> => {
+        if (this.subscribeFailures > 0) {
+          this.subscribeFailures -= 1;
+          throw new Error("connection refused");
+        }
+        let fail: (error: Error) => void = () => {};
+        let resolve: () => void = () => {};
+        const done = new Promise<void>((res, rej) => {
+          fail = rej;
+          resolve = res;
+        });
+        const subscription: Subscription = { onValues, fail, interrupted: false };
+        this.subscriptions.push(subscription);
+        if (this.dropBeforeSnapshot > 0) {
+          this.dropBeforeSnapshot -= 1;
+          setTimeout(() => fail(new Error("subscription rejected")), 5);
+        } else if (!this.holdSnapshot) {
+          queueMicrotask(() => onValues([{ kind: "snapshot", projection: { runs: this.runs, turnItems: this.turnItems } }]));
+        }
+        return {
+          requestId: String(this.subscriptions.length),
+          done,
+          interrupt: () => {
+            subscription.interrupted = true;
+            resolve();
+          },
+        };
+      },
+      dispatchMessage: async (_threadId: string, text: string, options: { messageId: string; queue: boolean }) => {
+        this.dispatched.push({ ...options, text });
+        queueMicrotask(() => this.onDispatch(options.messageId, options.queue));
+      },
+      interruptRun: async () => {},
+      cancelQueuedRun: async (_threadId: string, runId: string) => {
+        this.cancelledQueued.push(runId);
+        this.emit({ type: "run.updated", payload: { id: runId, status: "cancelled" } });
+      },
+      stopThread: async () => {},
+      respondToRuntimeRequest: async (_threadId: string, requestId: string, decision: string) => {
+        this.responses.push({ requestId, decision });
+      },
+      turnItem: async (_threadId: string, itemId: string) => {
+        this.turnItemCalls += 1;
+        return this.fullItems.get(itemId);
+      },
+      close: () => {},
+    } as unknown as T3Api;
+  }
+
+  get live(): Subscription {
+    const subscription = this.subscriptions.at(-1);
+    assert.ok(subscription, "no thread subscription");
+    return subscription;
+  }
+
+  emit(event: Record<string, unknown>): void {
+    this.live.onValues([{ kind: "event", event }]);
+  }
+
+  item(runId: string, item: Record<string, unknown>): void {
+    this.emit({ type: "turn-item.updated", runId, payload: { runId, ...item } });
+  }
+}
+
+interface Editor {
+  readonly updates: acp.SessionUpdate[];
+  readonly permissionRequests: acp.RequestPermissionRequest[];
+  permissionAnswer: (request: acp.RequestPermissionRequest) => acp.RequestPermissionResponse;
+}
+
+async function withAgent(
+  fake: FakeT3,
+  body: (context: acp.ClientContext, editor: Editor, agent: T3AcpAgent) => Promise<void>,
+  options: { reconnectGraceMs?: number } = {},
+): Promise<void> {
+  const agent = new T3AcpAgent(options, fake.api());
+  const editor: Editor = {
+    updates: [],
+    permissionRequests: [],
+    permissionAnswer: (request) => ({ outcome: { outcome: "selected", optionId: request.options[0]!.optionId } }),
+  };
+  const app = acp.client({ name: "test-editor" });
+  app.onNotification(acp.methods.client.session.update, (context) => {
+    editor.updates.push(context.params.update);
+  });
+  app.onRequest(acp.methods.client.session.requestPermission, (context) => {
+    editor.permissionRequests.push(context.params);
+    return editor.permissionAnswer(context.params);
+  });
+  try {
+    await app.connectWith(agent.app(), async (context) => {
+      await context.request(acp.methods.agent.initialize, { protocolVersion: 1, clientCapabilities: {} });
+      await body(context, editor, agent);
+    });
+  } finally {
+    agent.close();
+  }
+}
+
+async function newSession(context: acp.ClientContext, fake: FakeT3): Promise<string> {
+  const session = await context.request(acp.methods.agent.session.new, { cwd: fake.workspace, mcpServers: [] });
+  await waitFor(() => fake.subscriptions.length > 0);
+  return session.sessionId;
+}
+
+async function waitFor(condition: () => boolean, timeoutMs = 2_000): Promise<void> {
+  const start = Date.now();
+  while (!condition()) {
+    if (Date.now() - start > timeoutMs) throw new Error("timed out waiting for a condition");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+function prompt(context: acp.ClientContext, sessionId: string, text: string): Promise<acp.PromptResponse> {
+  return context.request(acp.methods.agent.session.prompt, { sessionId, prompt: [{ type: "text", text }] });
+}
+
+/** Starts the editor's run as soon as its message is dispatched, then hands control to `script`. */
+function runOnDispatch(fake: FakeT3, runId: string, script: (messageId: string) => void): void {
+  fake.onDispatch = (messageId) => {
+    fake.emit({ type: "run.created", payload: { id: runId, userMessageId: messageId, status: "running" } });
+    script(messageId);
+  };
+}
+
+test("an approval reuses its command's card instead of drawing a second one", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context, editor) => {
+    const sessionId = await newSession(context, fake);
+    const nativeItemRef = { driver: "claudeAgent", nativeId: "toolu_1" };
+    runOnDispatch(fake, "run-1", () => {
+      fake.item("run-1", { id: "cmd-1", type: "command_execution", status: "running", input: "rm -rf build", nativeItemRef });
+      fake.item("run-1", { id: "approval-1", type: "approval_request", status: "pending", requestId: "req-1", requestKind: "command", prompt: "rm -rf build", nativeItemRef });
+    });
+    const finished = prompt(context, sessionId, "clean the build");
+    await waitFor(() => fake.responses.length === 1);
+    fake.item("run-1", { id: "approval-1", type: "approval_request", status: "completed", requestId: "req-1", requestKind: "command", prompt: "rm -rf build", nativeItemRef });
+    fake.item("run-1", { id: "cmd-1", type: "command_execution", status: "completed", input: "rm -rf build", nativeItemRef });
+    fake.emit({ type: "run.updated", payload: { id: "run-1", status: "completed" } });
+    assert.deepEqual(await finished, { stopReason: "end_turn" });
+
+    const cards = editor.updates.filter((update) => update.sessionUpdate === "tool_call");
+    assert.equal(cards.length, 1, "one card for the command and its approval");
+    assert.equal(editor.permissionRequests[0]?.toolCall.toolCallId, (cards[0] as { toolCallId: string }).toolCallId);
+    assert.equal(editor.permissionRequests[0]?.toolCall.title, undefined, "the command's title is kept");
+    assert.deepEqual(fake.responses, [{ requestId: "req-1", decision: "accept" }]);
+  });
+});
+
+test("an approval that arrives before its command still ends up as one card", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context, editor) => {
+    const sessionId = await newSession(context, fake);
+    const nativeItemRef = { driver: "claudeAgent", nativeId: "toolu_2" };
+    runOnDispatch(fake, "run-1", () => {
+      fake.item("run-1", { id: "approval-2", type: "approval_request", status: "pending", requestId: "req-2", requestKind: "command", prompt: "Allow running make?", nativeItemRef });
+    });
+    editor.permissionAnswer = (request) => ({ outcome: { outcome: "selected", optionId: request.options.find((option) => option.kind === "reject_once")!.optionId } });
+    const finished = prompt(context, sessionId, "build it");
+    await waitFor(() => fake.responses.length === 1);
+    fake.item("run-1", { id: "cmd-2", type: "command_execution", status: "failed", input: "make", nativeItemRef });
+    fake.item("run-1", { id: "approval-2", type: "approval_request", status: "cancelled", requestId: "req-2", requestKind: "command", prompt: "Allow running make?", nativeItemRef });
+    fake.emit({ type: "run.updated", payload: { id: "run-1", status: "completed" } });
+    await finished;
+
+    const ids = new Set(
+      editor.updates
+        .filter((update) => update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update")
+        .map((update) => (update as { toolCallId: string }).toolCallId),
+    );
+    assert.equal(ids.size, 1);
+    const last = editor.updates.filter((update) => update.sessionUpdate === "tool_call_update").at(-1) as acp.ToolCallUpdate;
+    assert.equal(last.status, "failed");
+    assert.equal(last.title, "make", "the command's own title replaces the approval's");
+    const contentUpdate = editor.updates.filter((update) => update.sessionUpdate === "tool_call_update" && (update as acp.ToolCallUpdate).content !== undefined).at(-1) as acp.ToolCallUpdate;
+    assert.deepEqual(contentUpdate.content, [], "the approval prompt text is cleared from the card");
+    assert.deepEqual(fake.responses, [{ requestId: "req-2", decision: "decline" }]);
+  });
+});
+
+test("a prompt that waits behind another run shows a queued card until it starts", async () => {
+  const fake = new FakeT3();
+  fake.runs = [{ id: "run-other", status: "running" }];
+  await withAgent(fake, async (context, editor) => {
+    const sessionId = await newSession(context, fake);
+    let messageId = "";
+    fake.onDispatch = (id, queue) => {
+      assert.equal(queue, true);
+      messageId = id;
+      fake.emit({ type: "run.created", payload: { id: "run-mine", userMessageId: id, status: "queued" } });
+    };
+    const finished = prompt(context, sessionId, "after that");
+    await waitFor(() => editor.updates.some((update) => update.sessionUpdate === "tool_call"));
+    const card = editor.updates.find((update) => update.sessionUpdate === "tool_call") as acp.ToolCall;
+    assert.equal(card.toolCallId, `queued:${messageId}`);
+    assert.equal(card.title, "Waiting for the current T3 run to finish");
+
+    fake.emit({ type: "run.updated", payload: { id: "run-other", status: "completed" } });
+    fake.emit({ type: "run.updated", payload: { id: "run-mine", status: "running" } });
+    await waitFor(() => editor.updates.some((update) => update.sessionUpdate === "tool_call_update"));
+    const closed = editor.updates.find((update) => update.sessionUpdate === "tool_call_update") as acp.ToolCallUpdate;
+    assert.equal(closed.status, "completed");
+
+    fake.emit({ type: "run.updated", payload: { id: "run-mine", status: "completed" } });
+    assert.deepEqual(await finished, { stopReason: "end_turn" });
+  });
+});
+
+test("cancelling a queued prompt cancels only its own run and marks the card", async () => {
+  const fake = new FakeT3();
+  fake.runs = [{ id: "run-other", status: "running" }];
+  await withAgent(fake, async (context, editor) => {
+    const sessionId = await newSession(context, fake);
+    fake.onDispatch = (id) => fake.emit({ type: "run.created", payload: { id: "run-mine", userMessageId: id, status: "queued" } });
+    const finished = prompt(context, sessionId, "after that");
+    await waitFor(() => editor.updates.some((update) => update.sessionUpdate === "tool_call"));
+    await context.notify(acp.methods.agent.session.cancel, { sessionId });
+    assert.deepEqual(await finished, { stopReason: "cancelled" });
+    assert.deepEqual(fake.cancelledQueued, ["run-mine"]);
+    const closed = editor.updates.find((update) => update.sessionUpdate === "tool_call_update") as acp.ToolCallUpdate;
+    assert.equal(closed.status, "failed");
+  });
+});
+
+test("runs T3 starts while the editor is idle are mirrored into the session", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context, editor) => {
+    const sessionId = await newSession(context, fake);
+    runOnDispatch(fake, "run-1", (messageId) => {
+      fake.item("run-1", { id: "user-1", type: "user_message", messageId, text: "start a background job" });
+      fake.item("run-1", { id: "reply-1", type: "assistant_message", text: "Started; I'll report back." });
+      fake.emit({ type: "run.updated", payload: { id: "run-1", status: "completed" } });
+    });
+    await prompt(context, sessionId, "start a background job");
+    const before = editor.updates.length;
+
+    // The background task finishing starts a follow-up run with no editor prompt.
+    fake.item("run-2", { id: "reply-2", type: "assistant_message", text: "The job finished." });
+    // A message typed in T3's own app, then its reply.
+    fake.item("run-3", { id: "user-3", type: "user_message", messageId: "from-phone", text: "and now?" });
+    fake.item("run-3", { id: "reply-3", type: "assistant_message", text: "All done." });
+    // A late event from the editor's own run is not echoed again.
+    fake.item("run-1", { id: "user-1", type: "user_message", messageId: "ignored", text: "start a background job" });
+    await waitFor(() => editor.updates.length >= before + 3);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    const mirrored = editor.updates.slice(before).map((update) => {
+      const chunk = update as { sessionUpdate: string; content?: { text?: string } };
+      return `${chunk.sessionUpdate}:${chunk.content?.text ?? ""}`;
+    });
+    assert.deepEqual(mirrored, [
+      "agent_message_chunk:The job finished.",
+      "user_message_chunk:and now?",
+      "agent_message_chunk:All done.",
+    ]);
+    assert.equal(editor.permissionRequests.length, 0);
+    void sessionId;
+  });
+});
+
+test("a mirrored run keeps streaming after an editor prompt queues behind it", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context, editor) => {
+    const sessionId = await newSession(context, fake);
+    fake.emit({ type: "run.created", payload: { id: "run-phone", status: "running" } });
+    fake.item("run-phone", { id: "story", type: "assistant_message", text: "Once upon" });
+    await waitFor(() => editor.updates.length === 1);
+
+    fake.onDispatch = (id) => fake.emit({ type: "run.created", payload: { id: "run-mine", userMessageId: id, status: "queued" } });
+    const finished = prompt(context, sessionId, "after the story");
+    await waitFor(() => editor.updates.some((update) => update.sessionUpdate === "tool_call"));
+    fake.item("run-phone", { id: "story", type: "assistant_message", text: "Once upon a time." });
+    fake.emit({ type: "run.updated", payload: { id: "run-phone", status: "completed" } });
+    fake.emit({ type: "run.updated", payload: { id: "run-mine", status: "running" } });
+    fake.item("run-mine", { id: "reply", type: "assistant_message", text: "pong" });
+    fake.emit({ type: "run.updated", payload: { id: "run-mine", status: "completed" } });
+    assert.deepEqual(await finished, { stopReason: "end_turn" });
+
+    const text = editor.updates
+      .filter((update) => update.sessionUpdate === "agent_message_chunk")
+      .map((update) => (update as { content: { text: string } }).content.text);
+    assert.deepEqual(text, ["Once upon", " a time.", "pong"]);
+    const closed = editor.updates.find((update) => update.sessionUpdate === "tool_call_update") as acp.ToolCallUpdate;
+    assert.equal(closed.title, "Waited for the earlier T3 run to finish");
+  });
+});
+
+test("a prompt survives a dropped connection and finishes once T3 is back", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context) => {
+    const sessionId = await newSession(context, fake);
+    runOnDispatch(fake, "run-1", () => {
+      fake.item("run-1", { id: "reply-1", type: "assistant_message", text: "Working" });
+    });
+    const finished = prompt(context, sessionId, "long task");
+    await waitFor(() => fake.dispatched.length === 1);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    // The run completes while the adapter is disconnected; the fresh snapshot reports it.
+    fake.subscribeFailures = 1;
+    fake.runs = [{ id: "run-1", userMessageId: fake.dispatched[0]!.messageId, status: "completed" }];
+    fake.live.fail(new Error("The T3 connection closed."));
+    assert.deepEqual(await finished, { stopReason: "end_turn" });
+    assert.equal(fake.subscriptions.length, 2, "resubscribed after the drop");
+  });
+});
+
+test("Stop still works while the adapter is reconnecting", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context) => {
+    const sessionId = await newSession(context, fake);
+    let messageId = "";
+    runOnDispatch(fake, "run-1", (id) => {
+      messageId = id;
+    });
+    const finished = prompt(context, sessionId, "long task");
+    await waitFor(() => messageId !== "");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    fake.runs = [{ id: "run-1", userMessageId: messageId, status: "running" }];
+    fake.live.fail(new Error("The T3 connection closed."));
+    await context.notify(acp.methods.agent.session.cancel, { sessionId });
+    await waitFor(() => fake.subscriptions.length === 2);
+    fake.emit({ type: "run.updated", payload: { id: "run-1", status: "interrupted" } });
+    assert.deepEqual(await finished, { stopReason: "cancelled" });
+  });
+});
+
+test("a prompt fails with a clear message when T3 stays unreachable", async () => {
+  const fake = new FakeT3();
+  await withAgent(
+    fake,
+    async (context) => {
+      const sessionId = await newSession(context, fake);
+      runOnDispatch(fake, "run-1", () => {});
+      const finished = prompt(context, sessionId, "long task");
+      await waitFor(() => fake.dispatched.length === 1);
+      fake.subscribeFailures = 1_000;
+      fake.live.fail(new Error("The T3 connection closed."));
+      await assert.rejects(finished, /Lost the connection to T3 and could not reconnect/);
+    },
+    { reconnectGraceMs: 300 },
+  );
+});
+
+test("interleaved mirrored runs each keep their own text", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context, editor) => {
+    await newSession(context, fake);
+    fake.item("run-2", { id: "r2", type: "assistant_message", text: "Hello " });
+    fake.item("run-3", { id: "u3", type: "user_message", messageId: "m3", text: "next?" });
+    fake.item("run-2", { id: "r2", type: "assistant_message", text: "Hello world" });
+    await waitFor(() => editor.updates.length >= 3);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const texts = editor.updates.map((update) => (update as { content: { text: string } }).content.text);
+    assert.deepEqual(texts, ["Hello ", "next?", "world"]);
+  });
+});
+
+test("a subscription dropped before its snapshot is not a reconnect, so the grace period still ends", async () => {
+  const fake = new FakeT3();
+  await withAgent(
+    fake,
+    async (context) => {
+      const sessionId = await newSession(context, fake);
+      runOnDispatch(fake, "run-1", () => {});
+      const finished = prompt(context, sessionId, "long task");
+      await waitFor(() => fake.dispatched.length === 1);
+      fake.dropBeforeSnapshot = 1_000;
+      fake.live.fail(new Error("The T3 connection closed."));
+      const started = Date.now();
+      await assert.rejects(finished, /could not reconnect/);
+      assert.ok(Date.now() - started < 2_000);
+      // Backoff: 0.5s, 1s, ... so only a few attempts fit in the grace period.
+      assert.ok(fake.subscriptions.length <= 4, `subscribed ${fake.subscriptions.length} times`);
+    },
+    { reconnectGraceMs: 1_200 },
+  );
+});
+
+test("text produced while disconnected arrives from the reconnect snapshot", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context, editor) => {
+    const sessionId = await newSession(context, fake);
+    runOnDispatch(fake, "run-1", () => {
+      fake.item("run-1", { id: "reply", type: "assistant_message", text: "Working" });
+    });
+    const finished = prompt(context, sessionId, "long task");
+    await waitFor(() => editor.updates.length === 1);
+    fake.runs = [{ id: "run-1", userMessageId: fake.dispatched[0]!.messageId, status: "completed" }];
+    fake.turnItems = [{ id: "reply", runId: "run-1", ordinal: 1, type: "assistant_message", text: "Working, all done." }];
+    fake.live.fail(new Error("The T3 connection closed."));
+    assert.deepEqual(await finished, { stopReason: "end_turn" });
+    const texts = editor.updates.map((update) => (update as { content: { text: string } }).content.text);
+    assert.deepEqual(texts, ["Working", ", all done."]);
+  });
+});
+
+test("Stop before T3's first snapshot ends the prompt at once", async () => {
+  const fake = new FakeT3();
+  fake.holdSnapshot = true;
+  await withAgent(fake, async (context) => {
+    const sessionId = await newSession(context, fake);
+    const started = Date.now();
+    const finished = prompt(context, sessionId, "anything");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await context.notify(acp.methods.agent.session.cancel, { sessionId });
+    assert.deepEqual(await finished, { stopReason: "cancelled" });
+    assert.ok(Date.now() - started < 1_000);
+    assert.equal(fake.dispatched.length, 0);
+  });
+});
+
+test("a queued prompt whose run fails says so instead of claiming it was cancelled", async () => {
+  const fake = new FakeT3();
+  fake.runs = [{ id: "run-other", status: "running" }];
+  await withAgent(fake, async (context, editor) => {
+    const sessionId = await newSession(context, fake);
+    fake.onDispatch = (id) => fake.emit({ type: "run.created", payload: { id: "run-mine", userMessageId: id, status: "queued" } });
+    const finished = prompt(context, sessionId, "after that");
+    await waitFor(() => editor.updates.some((update) => update.sessionUpdate === "tool_call"));
+    fake.emit({ type: "run.updated", payload: { id: "run-mine", status: "failed" } });
+    await assert.rejects(finished);
+    const closed = editor.updates.find((update) => update.sessionUpdate === "tool_call_update") as acp.ToolCallUpdate;
+    assert.equal(closed.title, "Failed while waiting in T3's queue");
+  });
+});
+
+test("a reconnect snapshot keeps command output that was already fetched", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context, editor) => {
+    const sessionId = await newSession(context, fake);
+    const omitted = { id: "c1", type: "command_execution", status: "completed", input: "echo hi", outputOmitted: true };
+    fake.fullItems.set("c1", { ...omitted, outputOmitted: false, output: "hi\n", exitCode: 0 });
+    runOnDispatch(fake, "run-1", () => fake.item("run-1", omitted));
+    const finished = prompt(context, sessionId, "say hi");
+    await waitFor(() => editor.updates.some((update) => update.sessionUpdate === "tool_call_update"));
+    fake.runs = [{ id: "run-1", userMessageId: fake.dispatched[0]!.messageId, status: "completed" }];
+    fake.turnItems = [{ ...omitted, runId: "run-1", ordinal: 1 }];
+    fake.live.fail(new Error("The T3 connection closed."));
+    await finished;
+    const contents = editor.updates
+      .filter((update) => update.sessionUpdate === "tool_call_update" && (update as acp.ToolCallUpdate).content !== undefined)
+      .map((update) => (update as acp.ToolCallUpdate).content);
+    assert.deepEqual(contents.at(-1), [{ type: "content", content: { type: "text", text: "hi\n" } }]);
+  });
+});
+
+test("events buffered before the run was known do not override a newer reconnect snapshot", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context, editor) => {
+    const sessionId = await newSession(context, fake);
+    fake.onDispatch = () => {
+      // Arrives before T3 says which run is ours, so it is buffered.
+      fake.item("run-1", { id: "c1", type: "command_execution", status: "running", input: "ls" });
+    };
+    const finished = prompt(context, sessionId, "list");
+    await waitFor(() => fake.dispatched.length === 1);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    fake.runs = [{ id: "run-1", userMessageId: fake.dispatched[0]!.messageId, status: "completed" }];
+    fake.turnItems = [{ id: "c1", runId: "run-1", ordinal: 1, type: "command_execution", status: "completed", input: "ls", output: "a.txt", exitCode: 0 }];
+    fake.live.fail(new Error("The T3 connection closed."));
+    await finished;
+    const last = editor.updates.filter((update) => update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update").at(-1) as acp.ToolCallUpdate;
+    assert.equal(last.status, "completed");
+  });
+});
+
+test("closing the adapter while a session is being created starts no reconnect loop", async () => {
+  const fake = new FakeT3();
+  let release: () => void = () => {};
+  fake.createThreadGate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  fake.subscribeFailures = 1_000;
+  const agent = new T3AcpAgent({}, fake.api());
+  const app = acp.client({ name: "test-editor" });
+  await app.connectWith(agent.app(), async (context) => {
+    await context.request(acp.methods.agent.initialize, { protocolVersion: 1, clientCapabilities: {} });
+    const created = context.request(acp.methods.agent.session.new, { cwd: fake.workspace, mcpServers: [] });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    agent.close();
+    release();
+    await assert.rejects(created, /shutting down/);
+  });
+  const before = fake.subscribeFailures;
+  await new Promise((resolve) => setTimeout(resolve, 700));
+  assert.equal(fake.subscribeFailures, before, "no subscription attempts after close");
+});
+
+test("an approval-first file edit with no diff does not keep the approval prompt", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context, editor) => {
+    const sessionId = await newSession(context, fake);
+    const nativeItemRef = { driver: "claudeAgent", nativeId: "toolu_fc" };
+    runOnDispatch(fake, "run-1", () => {
+      fake.item("run-1", { id: "ap1", type: "approval_request", status: "pending", requestId: "req1", requestKind: "file-change", prompt: "Allow editing foo.ts?", nativeItemRef });
+    });
+    editor.permissionAnswer = (request) => ({ outcome: { outcome: "selected", optionId: request.options.find((option) => option.kind === "reject_once")!.optionId } });
+    const finished = prompt(context, sessionId, "edit foo");
+    await waitFor(() => fake.responses.length === 1);
+    const declined = { id: "fc1", type: "file_change", status: "failed", fileName: "foo.ts", nativeItemRef };
+    fake.fullItems.set("fc1", declined);
+    fake.item("run-1", declined);
+    fake.emit({ type: "run.updated", payload: { id: "run-1", status: "completed" } });
+    await finished;
+    const contentUpdate = editor.updates
+      .filter((update) => update.sessionUpdate === "tool_call_update" && (update as acp.ToolCallUpdate).content !== undefined)
+      .at(-1) as acp.ToolCallUpdate;
+    assert.deepEqual(contentUpdate.content, []);
+  });
+});
+
+test("a cancel pending when a reconnect snapshot shows the run already finished sends no stop to T3", async () => {
+  const fake = new FakeT3();
+  let interrupts = 0;
+  const api = fake.api();
+  api.interruptRun = async () => {
+    interrupts += 1;
+  };
+  const agent = new T3AcpAgent({}, api);
+  const app = acp.client({ name: "test-editor" });
+  try {
+    await app.connectWith(agent.app(), async (context) => {
+      await context.request(acp.methods.agent.initialize, { protocolVersion: 1, clientCapabilities: {} });
+      const sessionId = await newSession(context, fake);
+      const finished = prompt(context, sessionId, "anything");
+      await waitFor(() => fake.dispatched.length === 1);
+      await context.notify(acp.methods.agent.session.cancel, { sessionId });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      fake.runs = [{ id: "run-1", userMessageId: fake.dispatched[0]!.messageId, status: "completed" }];
+      fake.live.fail(new Error("The T3 connection closed."));
+      assert.deepEqual(await finished, { stopReason: "cancelled" });
+    });
+  } finally {
+    agent.close();
+  }
+  assert.equal(interrupts, 0);
+  assert.deepEqual(fake.cancelledQueued, []);
+});

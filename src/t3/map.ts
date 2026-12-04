@@ -32,6 +32,9 @@ export interface T3TurnItem {
   readonly reason?: string;
   readonly options?: ReadonlyArray<{ decision?: string; label?: string; warning?: string }>;
   readonly toolName?: string | null;
+  /** Set when the tool never ran, e.g. a declined approval or a permission rule. */
+  readonly toolNonExecutionKind?: string | null;
+  readonly nativeItemRef?: { readonly driver?: string; readonly nativeId?: string } | null;
 }
 
 export interface ToolCallDescriptor {
@@ -187,6 +190,14 @@ function describeFileChange(item: T3TurnItem, cwd: string): ToolCallDescriptor |
   };
 }
 
+/** The provider's own id for the tool use behind an item; an approval and the command it gates share it. */
+export function nativeItemKey(item: T3TurnItem): string | undefined {
+  const ref = item.nativeItemRef;
+  if (ref === null || ref === undefined) return undefined;
+  if (typeof ref.nativeId !== "string" || ref.nativeId.length === 0) return undefined;
+  return `${typeof ref.driver === "string" ? ref.driver : ""}:${ref.nativeId}`;
+}
+
 export function toolCallIdFor(item: T3TurnItem): string {
   return `t3:${item.id ?? `${item.type ?? "item"}:${Math.random().toString(36).slice(2)}`}`;
 }
@@ -199,14 +210,27 @@ export function describeToolItem(item: T3TurnItem, cwd: string): ToolCallDescrip
       const output = typeof item.output === "string" ? item.output : "";
       const failed = item.outputIndicatesFailure === true || (typeof item.exitCode === "number" && item.exitCode !== 0);
       const status = failed && item.status === "completed" ? "failed" : toolStatus(item.status);
+      const title = item.title ?? (firstLine(command) || "Run command");
+      const hasOutput = output.length > 0 || typeof item.exitCode === "number";
+      // Editors draw command cards without a failure mark, so a command that never ran gets a plain card.
+      if (typeof item.toolNonExecutionKind === "string" && item.toolNonExecutionKind.length > 0) {
+        return {
+          toolCallId: toolCallIdFor(item),
+          title: `Not run: ${title}`,
+          kind: "other",
+          status: "failed",
+          ...(output.length > 0 ? { content: [textContent(output)] } : {}),
+          rawInput: { command },
+        };
+      }
       return {
         toolCallId: toolCallIdFor(item),
-        title: item.title ?? (firstLine(command) || "Run command"),
+        title,
         kind: "execute",
         status,
         ...(output.length > 0 ? { content: [textContent(output)] } : {}),
         rawInput: { command },
-        rawOutput: { output, exitCode: item.exitCode },
+        ...(hasOutput ? { rawOutput: { output, exitCode: item.exitCode } } : {}),
       };
     }
     case "file_search": {

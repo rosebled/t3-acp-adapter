@@ -11,10 +11,10 @@ import {
   DeltaTracker,
   approvalOptions,
   describeToolItem,
+  nativeItemKey,
   planFromArtifact,
   planFromTurnItem,
   promptFromBlocks,
-  toolCallIdFor,
   type T3TurnItem,
   type ToolCallDescriptor,
 } from "./t3/map.js";
@@ -22,13 +22,32 @@ import type { RpcStream } from "./t3/socket.js";
 
 type RunOutcome = "completed" | "failed" | "cancelled";
 
+/** The parts of T3Client the agent uses; tests substitute a fake server. */
+export type T3Api = Pick<
+  T3Client,
+  | "projects"
+  | "settings"
+  | "createThread"
+  | "subscribeThread"
+  | "dispatchMessage"
+  | "interruptRun"
+  | "cancelQueuedRun"
+  | "stopThread"
+  | "respondToRuntimeRequest"
+  | "turnItem"
+  | "close"
+>;
+
 interface ApprovalState {
   requested: boolean;
   resolved: boolean;
 }
 
-interface ActivePrompt {
+/** What is being shown for one T3 run: the editor's own prompt, or a run mirrored from T3. */
+interface TurnView {
   readonly messageId: string;
+  /** A run T3 started on its own (another device, a background task finishing); no permission prompts. */
+  readonly mirrored: boolean;
   runId: string | undefined;
   runStatus: string | undefined;
   dispatched: boolean;
@@ -39,15 +58,14 @@ interface ActivePrompt {
   readonly outcomePromise: Promise<RunOutcome>;
   readonly resolveOutcome: (outcome: RunOutcome) => void;
   readonly toolStates: Map<string, ToolCallDescriptor>;
+  /** Cards whose current content is an approval's prompt, which the gated tool's item should replace. */
+  readonly approvalCards: Set<string>;
   readonly deltas: Map<string, DeltaTracker>;
   readonly approvals: Map<string, ApprovalState>;
   seenAssistantText: boolean;
   lastAssistantMessage: { messageId: string; text: string } | undefined;
-  notifications: Promise<void>;
-  subscription: RpcStream | undefined;
-  context: acp.AgentRequestContext<acp.PromptRequest> | undefined;
-  snapshotSeen: boolean;
-  snapshotResolve: (() => void) | undefined;
+  /** Shown while the prompt waits behind another run in T3's queue. */
+  queuedCard: "open" | "closed" | undefined;
   /** Events that arrived before this prompt's run id was known; replayed once it is. */
   readonly early: Array<{ runId: string | undefined; event: Record<string, unknown> }>;
   /** Full-item fetches still in flight; awaited before the prompt returns. */
@@ -55,13 +73,14 @@ interface ActivePrompt {
   readonly fetchedItems: Set<string>;
 }
 
-function createActivePrompt(messageId: string): ActivePrompt {
+function createTurnView(messageId: string, mirrored = false): TurnView {
   let resolveOutcome: (outcome: RunOutcome) => void = () => {};
   const outcomePromise = new Promise<RunOutcome>((resolve) => {
     resolveOutcome = resolve;
   });
   return {
     messageId,
+    mirrored,
     runId: undefined,
     runStatus: undefined,
     dispatched: false,
@@ -72,15 +91,12 @@ function createActivePrompt(messageId: string): ActivePrompt {
     outcomePromise,
     resolveOutcome,
     toolStates: new Map(),
+    approvalCards: new Set(),
     deltas: new Map(),
     approvals: new Map(),
     seenAssistantText: false,
     lastAssistantMessage: undefined,
-    notifications: Promise.resolve(),
-    subscription: undefined,
-    context: undefined,
-    snapshotSeen: false,
-    snapshotResolve: undefined,
+    queuedCard: undefined,
     early: [],
     fetches: new Set(),
     fetchedItems: new Set(),
@@ -92,7 +108,28 @@ interface SessionState {
   readonly threadId: string;
   readonly cwd: string;
   readonly projectId: string;
-  active: ActivePrompt | undefined;
+  /** Connection-scoped, so updates can reach the editor between prompts too. */
+  readonly client: acp.AgentContext;
+  active: TurnView | undefined;
+  /** Runs T3 streams while no editor prompt owns them, by run id (several can interleave). */
+  readonly mirrors: Map<string, TurnView>;
+  /** Run statuses from the thread subscription, used to decide whether a prompt must queue. */
+  readonly runs: Map<string, string>;
+  /** Runs and messages the editor started; never mirrored back. */
+  readonly ownRunIds: Set<string>;
+  readonly ownMessageIds: Set<string>;
+  /** Tool calls keyed by the provider's native item, so an approval reuses its command's card. */
+  readonly nativeToolCalls: Map<string, string>;
+  readonly nativeToolItemsSeen: Set<string>;
+  notifications: Promise<void>;
+  stream: RpcStream | undefined;
+  snapshotSeen: boolean;
+  readonly snapshotWaiters: Array<() => void>;
+  connectionLost: boolean;
+  lostTimer: NodeJS.Timeout | undefined;
+  retryDelayMs: number;
+  retryTimer: NodeJS.Timeout | undefined;
+  closed: boolean;
 }
 
 export interface AgentOptions {
@@ -100,6 +137,8 @@ export interface AgentOptions {
   readonly model?: string;
   readonly serverUrl?: string;
   readonly cliPath?: string;
+  /** How long a prompt survives a lost T3 connection before failing. */
+  readonly reconnectGraceMs?: number;
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -121,6 +160,12 @@ function terminalOutcome(status: unknown): RunOutcome | undefined {
   }
 }
 
+function eventRunId(event: Record<string, unknown>): string | undefined {
+  if (typeof event.runId === "string") return event.runId;
+  const payload = event.payload;
+  return isObject(payload) && typeof payload.runId === "string" ? payload.runId : undefined;
+}
+
 function modelSelectionFrom(value: unknown): ModelSelection | undefined {
   if (!isObject(value)) return undefined;
   if (typeof value.instanceId !== "string" || typeof value.model !== "string") return undefined;
@@ -139,22 +184,30 @@ function readSavedFile(filePath: string): string | undefined {
 }
 
 const RUNTIME_MODES = new Set(["approval-required", "auto-accept-edits", "auto", "full-access"]);
+const DEFAULT_RECONNECT_GRACE_MS = 30_000;
+const MAX_RETRY_DELAY_MS = 5_000;
+const MAX_MIRRORED_RUNS = 16;
 
 export class T3AcpAgent {
-  private readonly auth: ServerAuth;
-  private readonly client: T3Client;
+  private readonly client: T3Api;
   private readonly sessions = new Map<string, SessionState>();
+  private readonly reconnectGraceMs: number;
+  private closed = false;
 
-  constructor(private readonly options: AgentOptions = {}) {
-    this.auth = new ServerAuth({ ...(options.serverUrl === undefined ? {} : { serverUrl: options.serverUrl }), ...(options.cliPath === undefined ? {} : { cliPath: options.cliPath }) });
-    this.client = new T3Client(this.auth);
+  constructor(private readonly options: AgentOptions = {}, client?: T3Api) {
+    this.client =
+      client ??
+      new T3Client(
+        new ServerAuth({ ...(options.serverUrl === undefined ? {} : { serverUrl: options.serverUrl }), ...(options.cliPath === undefined ? {} : { cliPath: options.cliPath }) }),
+      );
+    this.reconnectGraceMs = options.reconnectGraceMs ?? DEFAULT_RECONNECT_GRACE_MS;
   }
 
   app(): acp.AgentApp {
     const app = acp.agent({ name: "t3-acp-adapter" });
     app.onRequest(acp.methods.agent.initialize, (context) => this.initialize(context.params));
-    app.onRequest(acp.methods.agent.session.new, (context) => this.newSession(context.params));
-    app.onRequest(acp.methods.agent.session.prompt, (context) => this.prompt(context.params, context));
+    app.onRequest(acp.methods.agent.session.new, (context) => this.newSession(context.params, context.client));
+    app.onRequest(acp.methods.agent.session.prompt, (context) => this.prompt(context.params));
     app.onNotification(acp.methods.agent.session.cancel, (context) => this.cancel(context.params));
     return app;
   }
@@ -169,16 +222,16 @@ export class T3AcpAgent {
     };
   }
 
-  private async newSession(params: acp.NewSessionRequest): Promise<acp.NewSessionResponse> {
+  private async newSession(params: acp.NewSessionRequest, client: acp.AgentContext): Promise<acp.NewSessionResponse> {
     try {
-      return await this.createSession(params);
+      return await this.createSession(params, client);
     } catch (error) {
       if (error instanceof acp.RequestError) throw error;
       throw new acp.RequestError(-32603, describeError(error));
     }
   }
 
-  private async createSession(params: acp.NewSessionRequest): Promise<acp.NewSessionResponse> {
+  private async createSession(params: acp.NewSessionRequest, client: acp.AgentContext): Promise<acp.NewSessionResponse> {
     const cwd = path.resolve(params.cwd);
     const canonicalCwd = await canonicalPath(cwd);
     const projects = await this.client.projects();
@@ -206,14 +259,34 @@ export class T3AcpAgent {
       interactionMode: "default",
     });
     const sessionId = threadId;
-    this.sessions.set(sessionId, {
+    const session: SessionState = {
       sessionId,
       threadId,
       cwd,
       projectId: project.id,
+      client,
       active: undefined,
-    });
+      mirrors: new Map(),
+      runs: new Map(),
+      ownRunIds: new Set(),
+      ownMessageIds: new Set(),
+      nativeToolCalls: new Map(),
+      nativeToolItemsSeen: new Set(),
+      notifications: Promise.resolve(),
+      stream: undefined,
+      snapshotSeen: false,
+      snapshotWaiters: [],
+      connectionLost: false,
+      lostTimer: undefined,
+      retryDelayMs: 500,
+      retryTimer: undefined,
+      closed: false,
+    };
+    // The editor may have gone away while the thread was being created.
+    if (this.closed) throw new acp.RequestError(-32603, "The adapter is shutting down.");
+    this.sessions.set(sessionId, session);
     info(`session ${sessionId} uses project "${project.title}" (${project.id})`);
+    void this.watch(session);
     return { sessionId };
   }
 
@@ -240,7 +313,75 @@ export class T3AcpAgent {
     );
   }
 
-  private async prompt(params: acp.PromptRequest, context: acp.AgentRequestContext<acp.PromptRequest>): Promise<acp.PromptResponse> {
+  /** Keeps one thread subscription open for the session's lifetime, resubscribing after a lost connection. */
+  private async watch(session: SessionState): Promise<void> {
+    if (session.closed) return;
+    try {
+      const stream = await this.client.subscribeThread(session.threadId, (values) => this.handleValues(session, values));
+      if (session.closed) {
+        stream.interrupt();
+        return;
+      }
+      session.stream = stream;
+      void stream.done.then(
+        () => this.watchEnded(session, stream, undefined),
+        (error: unknown) => this.watchEnded(session, stream, error),
+      );
+    } catch (error) {
+      this.watchEnded(session, undefined, error);
+    }
+  }
+
+  private watchEnded(session: SessionState, stream: RpcStream | undefined, error: unknown): void {
+    if (stream !== undefined && session.stream !== stream) return;
+    session.stream = undefined;
+    if (session.closed) return;
+    debug(`thread subscription ended${error === undefined ? "" : `: ${describeError(error)}`}`);
+    if (!session.connectionLost) {
+      session.connectionLost = true;
+      warn(`lost the connection to T3; reconnecting`);
+      this.armLostTimer(session);
+    }
+    const delay = session.retryDelayMs;
+    session.retryDelayMs = Math.min(session.retryDelayMs * 2, MAX_RETRY_DELAY_MS);
+    const timer = setTimeout(() => {
+      session.retryTimer = undefined;
+      void this.watch(session);
+    }, delay);
+    timer.unref();
+    session.retryTimer = timer;
+  }
+
+  /** A prompt survives a short outage (its run keeps going in T3, and Stop still works once back). */
+  private armLostTimer(session: SessionState): void {
+    if (session.lostTimer !== undefined || session.active === undefined) return;
+    const timer = setTimeout(() => {
+      session.lostTimer = undefined;
+      const active = session.active;
+      if (active === undefined || !session.connectionLost) return;
+      this.failIfOpen(
+        session,
+        active,
+        `Lost the connection to T3 and could not reconnect within ${Math.round(this.reconnectGraceMs / 1000)} seconds. The run may still be going in T3.`,
+      );
+    }, this.reconnectGraceMs);
+    timer.unref();
+    session.lostTimer = timer;
+  }
+
+  private waitForSnapshot(session: SessionState, timeoutMs: number): Promise<void> {
+    if (session.snapshotSeen) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, timeoutMs);
+      timer.unref();
+      session.snapshotWaiters.push(() => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+  }
+
+  private async prompt(params: acp.PromptRequest): Promise<acp.PromptResponse> {
     const session = this.sessions.get(params.sessionId);
     if (session === undefined) {
       throw new acp.RequestError(-32602, `Unknown session ${params.sessionId}.`);
@@ -253,48 +394,29 @@ export class T3AcpAgent {
       throw new acp.RequestError(-32602, "The prompt contains no text.");
     }
 
-    const active = createActivePrompt(randomUUID());
-    active.context = context;
+    const active = createTurnView(randomUUID());
     session.active = active;
-    let queue = false;
+    session.ownMessageIds.add(active.messageId);
+    if (session.connectionLost) this.armLostTimer(session);
 
     try {
-      const snapshotArrived = new Promise<void>((resolve) => {
-        active.snapshotResolve = resolve;
-      });
-      const stream = await this.client.subscribeThread(session.threadId, (values) => {
-        this.handleValues(session, active, values, context, (snapshotRuns) => {
-          queue = snapshotRuns;
-        });
-      });
-      active.subscription = stream;
-      // If the subscription ends (T3 restarted, connection lost) the run's end will never arrive.
-      void stream.done.then(
-        () => this.failIfOpen(session, active, "The connection to T3 ended before the run finished."),
-        (error: unknown) => this.failIfOpen(session, active, `The connection to T3 failed: ${describeError(error)}`),
-      );
-      let snapshotTimer: NodeJS.Timeout | undefined;
-      await Promise.race([
-        snapshotArrived,
-        active.outcomePromise,
-        new Promise<void>((resolve) => {
-          snapshotTimer = setTimeout(resolve, 10_000);
-          snapshotTimer.unref();
-        }),
-      ]);
-      clearTimeout(snapshotTimer);
+      await Promise.race([this.waitForSnapshot(session, 10_000), active.outcomePromise]);
       if (active.cancelRequested && active.outcome === undefined) {
         this.finish(session, active, "cancelled");
       }
       if (active.outcome === undefined) {
+        const queue = [...session.runs.values()].some((status) => isActiveRunStatus(status));
         // Set before awaiting, so a cancel during the dispatch call arms the stop fallback.
         active.dispatched = true;
         await this.client.dispatchMessage(session.threadId, text, { messageId: active.messageId, queue });
         debug(`dispatched ${active.messageId} (${queue ? "queued" : "starting"})`);
+        if (queue && active.outcome === undefined && (active.runStatus === undefined || active.runStatus === "queued")) {
+          this.openQueuedCard(session, active);
+        }
       }
       const outcome = await active.outcomePromise;
       while (active.fetches.size > 0) await Promise.allSettled([...active.fetches]);
-      await active.notifications;
+      await session.notifications;
       if (outcome === "failed") {
         throw new acp.RequestError(-32603, active.failureMessage ?? "The T3 run failed.");
       }
@@ -304,41 +426,59 @@ export class T3AcpAgent {
       if (error instanceof acp.RequestError) throw error;
       throw new acp.RequestError(-32603, describeError(error));
     } finally {
-      active.subscription?.interrupt();
+      // A prompt that ended by throwing (e.g. the dispatch failed) must stop any cancel retries too.
+      if (active.outcome === undefined) active.outcome = "failed";
       if (active.cancelFallback !== undefined) clearTimeout(active.cancelFallback);
+      if (session.lostTimer !== undefined) clearTimeout(session.lostTimer);
+      session.lostTimer = undefined;
       session.active = undefined;
     }
   }
 
-  private handleValues(
-    session: SessionState,
-    active: ActivePrompt,
-    values: ReadonlyArray<unknown>,
-    context: acp.AgentRequestContext<acp.PromptRequest>,
-    onSnapshot: (queue: boolean) => void,
-  ): void {
+  private openQueuedCard(session: SessionState, active: TurnView): void {
+    if (active.queuedCard !== undefined) return;
+    active.queuedCard = "open";
+    this.notifyUpdate(session, {
+      sessionUpdate: "tool_call",
+      toolCallId: `queued:${active.messageId}`,
+      title: "Waiting for the current T3 run to finish",
+      kind: "other",
+      status: "pending",
+    });
+  }
+
+  private closeQueuedCard(session: SessionState, active: TurnView, outcome: RunOutcome | "started"): void {
+    if (active.queuedCard !== "open") return;
+    active.queuedCard = "closed";
+    const title =
+      outcome === "cancelled"
+        ? "Cancelled while waiting in T3's queue"
+        : outcome === "failed"
+          ? "Failed while waiting in T3's queue"
+          : "Waited for the earlier T3 run to finish";
+    this.notifyUpdate(session, {
+      sessionUpdate: "tool_call_update",
+      toolCallId: `queued:${active.messageId}`,
+      status: outcome === "cancelled" || outcome === "failed" ? "failed" : "completed",
+      title,
+    });
+  }
+
+  private handleValues(session: SessionState, values: ReadonlyArray<unknown>): void {
     for (const value of values) {
-      if (active.outcome !== undefined) return;
       if (!isObject(value)) continue;
       if (value.kind === "snapshot") {
-        const projection = value.projection;
-        if (isObject(projection)) {
-          const runs = Array.isArray(projection.runs) ? projection.runs : [];
-          const hasActiveRun = runs.some((run) => isObject(run) && isActiveRunStatus(run.status));
-          onSnapshot(hasActiveRun);
-          for (const run of runs) {
-            if (!isObject(run)) continue;
-            if (run.userMessageId === active.messageId && typeof run.id === "string") {
-              this.learnRun(session, active, run.id, run.status, context);
-            }
-          }
-          active.snapshotSeen = true;
-          active.snapshotResolve?.();
-        }
+        this.handleSnapshot(session, value.projection);
         continue;
       }
       if (value.kind === "event" && isObject(value.event)) {
-        this.handleEvent(session, active, value.event, context);
+        this.trackRun(session, value.event);
+        const active = session.active;
+        if (active !== undefined && active.outcome === undefined && !this.belongsToMirror(session, active, value.event)) {
+          this.handleEvent(session, active, value.event);
+        } else {
+          this.mirrorEvent(session, value.event);
+        }
         continue;
       }
       if (value.kind === "unknown-event") {
@@ -351,12 +491,51 @@ export class T3AcpAgent {
     }
   }
 
-  private handleEvent(
-    session: SessionState,
-    active: ActivePrompt,
-    event: Record<string, unknown>,
-    context: acp.AgentRequestContext<acp.PromptRequest>,
-  ): void {
+  private handleSnapshot(session: SessionState, projection: unknown): void {
+    if (!isObject(projection)) return;
+    // Only a snapshot proves the subscription was accepted, so recovery is decided here.
+    session.retryDelayMs = 500;
+    if (session.connectionLost) {
+      session.connectionLost = false;
+      if (session.lostTimer !== undefined) clearTimeout(session.lostTimer);
+      session.lostTimer = undefined;
+      info(`reconnected to T3 thread ${session.threadId}`);
+    }
+    const runs = Array.isArray(projection.runs) ? projection.runs : [];
+    session.runs.clear();
+    for (const run of runs) {
+      if (isObject(run) && typeof run.id === "string" && typeof run.status === "string") session.runs.set(run.id, run.status);
+    }
+    const active = session.active;
+    if (active !== undefined && active.outcome === undefined) {
+      for (const run of runs) {
+        if (!isObject(run) || run.userMessageId !== active.messageId || typeof run.id !== "string") continue;
+        if (active.runId !== undefined && active.runId !== run.id) continue;
+        // After a reconnect, catch up on what the run produced while the editor was cut off.
+        const items = Array.isArray(projection.turnItems) ? projection.turnItems : [];
+        const runItems = items
+          .filter((item): item is Record<string, unknown> => isObject(item) && item.runId === run.id)
+          .sort((left, right) => (typeof left.ordinal === "number" ? left.ordinal : 0) - (typeof right.ordinal === "number" ? right.ordinal : 0));
+        // Learn the run first so older buffered events replay before the snapshot's newer items,
+        // and apply its status last so the items arrive before the prompt ends.
+        this.learnRun(session, active, run.id, run.status, false);
+        for (const item of runItems) this.handleTurnItem(session, active, item as T3TurnItem);
+        this.learnRun(session, active, run.id, run.status);
+      }
+    }
+    session.snapshotSeen = true;
+    for (const waiter of session.snapshotWaiters.splice(0)) waiter();
+  }
+
+  private trackRun(session: SessionState, event: Record<string, unknown>): void {
+    if (event.type !== "run.created" && event.type !== "run.updated") return;
+    const payload = event.payload;
+    if (isObject(payload) && typeof payload.id === "string" && typeof payload.status === "string") {
+      session.runs.set(payload.id, payload.status);
+    }
+  }
+
+  private handleEvent(session: SessionState, active: TurnView, event: Record<string, unknown>): void {
     const type = typeof event.type === "string" ? event.type : "";
     const payload = event.payload;
     const eventRunId = typeof event.runId === "string" ? event.runId : undefined;
@@ -364,7 +543,7 @@ export class T3AcpAgent {
       case "message.updated": {
         if (!isObject(payload)) return;
         if (payload.id === active.messageId && typeof payload.runId === "string") {
-          this.learnRun(session, active, payload.runId, undefined, context);
+          this.learnRun(session, active, payload.runId, undefined);
         }
         if (
           payload.role === "assistant" &&
@@ -383,7 +562,7 @@ export class T3AcpAgent {
         const runId = typeof payload.id === "string" ? payload.id : undefined;
         const isOurs = payload.userMessageId === active.messageId || (active.runId !== undefined && runId === active.runId);
         if (!isOurs) return;
-        if (runId !== undefined) this.learnRun(session, active, runId, payload.status, context);
+        if (runId !== undefined) this.learnRun(session, active, runId, payload.status);
         return;
       }
       case "turn-item.updated":
@@ -395,16 +574,11 @@ export class T3AcpAgent {
           return;
         }
         if (itemRunId !== undefined && itemRunId !== active.runId) return;
-        this.handleRunEvent(session, active, type, payload, context);
+        this.handleRunEvent(session, active, type, payload);
         return;
       }
       case "runtime-request.updated": {
-        if (!isObject(payload) || typeof payload.id !== "string") return;
-        if (payload.status !== "pending") {
-          const approval = active.approvals.get(payload.id);
-          if (approval !== undefined) approval.resolved = true;
-          else active.approvals.set(payload.id, { requested: false, resolved: true });
-        }
+        this.trackApprovalResolution(active, payload);
         return;
       }
       case "thread.created":
@@ -415,48 +589,104 @@ export class T3AcpAgent {
     }
   }
 
-  private handleRunEvent(
-    session: SessionState,
-    active: ActivePrompt,
-    type: string,
-    payload: unknown,
-    context: acp.AgentRequestContext<acp.PromptRequest>,
-  ): void {
-    if (type === "plan.updated") {
-      const plan = planFromArtifact(payload);
-      if (plan !== undefined) this.notifyUpdate(session, active, context, { sessionUpdate: "plan", entries: plan.entries });
-      return;
-    }
-    if (isObject(payload)) this.handleTurnItem(session, active, payload as T3TurnItem, context);
+  private trackApprovalResolution(view: TurnView, payload: unknown): void {
+    if (!isObject(payload) || typeof payload.id !== "string") return;
+    if (payload.status === "pending") return;
+    const approval = view.approvals.get(payload.id);
+    if (approval !== undefined) approval.resolved = true;
+    else view.approvals.set(payload.id, { requested: false, resolved: true });
   }
 
-  private replayEarly(session: SessionState, active: ActivePrompt, context: acp.AgentRequestContext<acp.PromptRequest>): void {
+  /** A run already being mirrored keeps streaming after an editor prompt queues behind it. */
+  private belongsToMirror(session: SessionState, active: TurnView, event: Record<string, unknown>): boolean {
+    if (event.type !== "turn-item.updated" && event.type !== "plan.updated") return false;
+    const runId = eventRunId(event);
+    return runId !== undefined && runId !== active.runId && session.mirrors.has(runId);
+  }
+
+  /** Runs T3 starts while the editor is idle: another device, or a background task finishing. */
+  private mirrorEvent(session: SessionState, event: Record<string, unknown>): void {
+    const type = typeof event.type === "string" ? event.type : "";
+    if (type === "runtime-request.updated") {
+      for (const mirror of session.mirrors.values()) this.trackApprovalResolution(mirror, event.payload);
+      return;
+    }
+    if (type !== "turn-item.updated" && type !== "plan.updated") return;
+    const payload = event.payload;
+    const runId = eventRunId(event);
+    if (runId === undefined || session.ownRunIds.has(runId)) return;
+    let mirror = session.mirrors.get(runId);
+    if (mirror === undefined) {
+      mirror = createTurnView(`mirror:${runId}`, true);
+      mirror.runId = runId;
+      session.mirrors.set(runId, mirror);
+      // Late items can follow a run's end, so finished runs are kept, only the oldest dropped.
+      if (session.mirrors.size > MAX_MIRRORED_RUNS) {
+        const oldest = session.mirrors.keys().next().value;
+        if (oldest !== undefined) session.mirrors.delete(oldest);
+      }
+      debug(`mirroring T3 run ${runId}`);
+    }
+    if (type === "turn-item.updated" && isObject(payload) && payload.type === "user_message") {
+      this.mirrorUserMessage(session, mirror, payload as T3TurnItem & { messageId?: unknown });
+      return;
+    }
+    this.handleRunEvent(session, mirror, type, payload);
+  }
+
+  private mirrorUserMessage(session: SessionState, mirror: TurnView, item: T3TurnItem & { messageId?: unknown }): void {
+    if (typeof item.messageId === "string" && session.ownMessageIds.has(item.messageId)) return;
+    if (typeof item.text !== "string") return;
+    const key = `user:${item.id ?? "message"}`;
+    let tracker = mirror.deltas.get(key);
+    if (tracker === undefined) {
+      tracker = new DeltaTracker();
+      mirror.deltas.set(key, tracker);
+    }
+    const delta = tracker.update(item.text);
+    if (delta.length === 0) return;
+    this.notifyUpdate(session, {
+      sessionUpdate: "user_message_chunk",
+      content: { type: "text", text: delta },
+      ...(typeof item.id === "string" ? { messageId: item.id } : {}),
+    });
+  }
+
+  private handleRunEvent(session: SessionState, view: TurnView, type: string, payload: unknown): void {
+    if (type === "plan.updated") {
+      const plan = planFromArtifact(payload);
+      if (plan !== undefined) this.notifyUpdate(session, { sessionUpdate: "plan", entries: plan.entries });
+      return;
+    }
+    if (isObject(payload)) this.handleTurnItem(session, view, payload as T3TurnItem);
+  }
+
+  private replayEarly(session: SessionState, active: TurnView): void {
     const early = active.early.splice(0);
     for (const { runId, event } of early) {
       if (runId !== undefined && runId !== active.runId) continue;
-      this.handleRunEvent(session, active, String(event.type), event.payload, context);
+      this.handleRunEvent(session, active, String(event.type), event.payload);
     }
   }
 
-  private failIfOpen(session: SessionState, active: ActivePrompt, message: string): void {
+  private failIfOpen(session: SessionState, active: TurnView, message: string): void {
     if (active.outcome !== undefined) return;
     active.failureMessage = message;
     this.finish(session, active, "failed");
   }
 
   /** Every way T3 can reveal this prompt's run (snapshot, message, run events) goes through here. */
-  private learnRun(
-    session: SessionState,
-    active: ActivePrompt,
-    runId: string,
-    status: unknown,
-    context: acp.AgentRequestContext<acp.PromptRequest>,
-  ): void {
+  /** `settle: false` learns the run without ending the prompt yet, so a caller can deliver items first. */
+  private learnRun(session: SessionState, active: TurnView, runId: string, status: unknown, settle = true): void {
     if (active.runId !== undefined && active.runId !== runId) return;
     const learned = active.runId === undefined;
     active.runId = runId;
+    session.ownRunIds.add(runId);
     if (typeof status === "string") active.runStatus = status;
     const outcome = terminalOutcome(status);
+    if (typeof status === "string" && status !== "queued" && outcome === undefined) {
+      this.closeQueuedCard(session, active, "started");
+    }
     if (learned) {
       if (active.cancelRequested) {
         // Cancel arrived before T3 reported the run: cancel it now that it has an id.
@@ -464,19 +694,22 @@ export class T3AcpAgent {
         active.cancelFallback = undefined;
         if (outcome === undefined) this.cancelRun(session, active);
       }
-      this.replayEarly(session, active, context);
+      this.replayEarly(session, active);
     }
-    if (outcome !== undefined) this.finish(session, active, outcome);
+    if (outcome !== undefined && settle) this.finish(session, active, outcome);
   }
 
   /** Queued runs need `queued-run.cancel`; T3 rejects `run.interrupt` until a run has started. */
-  private cancelRun(session: SessionState, active: ActivePrompt, attempt = 0): void {
+  private cancelRun(session: SessionState, active: TurnView, attempt = 0): void {
     const runId = active.runId;
     if (runId === undefined || active.outcome !== undefined) return;
     const queued = active.runStatus === "queued";
     const primary = queued ? this.client.cancelQueuedRun(session.threadId, runId) : this.client.interruptRun(session.threadId, runId);
     void primary
-      .catch(() => (queued ? this.client.interruptRun(session.threadId, runId) : this.client.cancelQueuedRun(session.threadId, runId)))
+      .catch(() => {
+        if (active.outcome !== undefined) return undefined;
+        return queued ? this.client.interruptRun(session.threadId, runId) : this.client.cancelQueuedRun(session.threadId, runId);
+      })
       .catch((error: unknown) => {
         if (active.outcome !== undefined) return;
         // A run still preparing (cold start, worktree setup) accepts neither; keep trying until it starts or ends.
@@ -490,7 +723,7 @@ export class T3AcpAgent {
   }
 
   /** Subscriptions omit edit text and command output; fetch the full item once it settles. */
-  private fetchFullItem(session: SessionState, active: ActivePrompt, item: T3TurnItem): void {
+  private fetchFullItem(session: SessionState, view: TurnView, item: T3TurnItem): void {
     const wanted =
       (item.type === "file_change" && item.oldStr === undefined) ||
       ((item.type === "command_execution" || item.type === "dynamic_tool") &&
@@ -498,44 +731,37 @@ export class T3AcpAgent {
     if (!wanted || typeof item.id !== "string") return;
     if (item.status !== "completed" && item.status !== "failed") return;
     const key = `${item.id}:${item.status}`;
-    if (active.fetchedItems.has(key)) return;
-    active.fetchedItems.add(key);
-    const context = active.context;
-    if (context === undefined) return;
+    if (view.fetchedItems.has(key)) return;
+    view.fetchedItems.add(key);
     const itemId = item.id;
     const fetch: Promise<void> = this.client
       .turnItem(session.threadId, itemId)
       .then((full) => {
-        if (isObject(full) && full.id === itemId) this.sendTool(session, active, context, full as T3TurnItem);
+        if (isObject(full) && full.id === itemId) this.sendTool(session, view, full as T3TurnItem);
       })
       .catch((error: unknown) => {
         debug(`could not fetch turn item ${itemId}: ${describeError(error)}`);
       })
       .finally(() => {
-        active.fetches.delete(fetch);
+        view.fetches.delete(fetch);
       });
-    active.fetches.add(fetch);
+    view.fetches.add(fetch);
   }
 
-  private handleTurnItem(
-    session: SessionState,
-    active: ActivePrompt,
-    item: T3TurnItem,
-    context: acp.AgentRequestContext<acp.PromptRequest>,
-  ): void {
+  private handleTurnItem(session: SessionState, view: TurnView, item: T3TurnItem): void {
     switch (item.type) {
       case "assistant_message": {
         if (typeof item.text !== "string") return;
         const key = item.id ?? item.type;
-        let tracker = active.deltas.get(key);
+        let tracker = view.deltas.get(key);
         if (tracker === undefined) {
           tracker = new DeltaTracker();
-          active.deltas.set(key, tracker);
+          view.deltas.set(key, tracker);
         }
         const delta = tracker.update(item.text);
         if (delta.length === 0) return;
-        active.seenAssistantText = true;
-        this.notifyUpdate(session, active, context, {
+        view.seenAssistantText = true;
+        this.notifyUpdate(session, {
           sessionUpdate: "agent_message_chunk",
           content: { type: "text", text: delta },
           ...(typeof item.id === "string" ? { messageId: item.id } : {}),
@@ -545,14 +771,14 @@ export class T3AcpAgent {
       case "reasoning": {
         if (typeof item.text !== "string") return;
         const key = item.id ?? "reasoning";
-        let tracker = active.deltas.get(key);
+        let tracker = view.deltas.get(key);
         if (tracker === undefined) {
           tracker = new DeltaTracker();
-          active.deltas.set(key, tracker);
+          view.deltas.set(key, tracker);
         }
         const delta = tracker.update(item.text);
         if (delta.length === 0) return;
-        this.notifyUpdate(session, active, context, {
+        this.notifyUpdate(session, {
           sessionUpdate: "agent_thought_chunk",
           content: { type: "text", text: delta },
           ...(typeof item.id === "string" ? { messageId: item.id } : {}),
@@ -561,17 +787,17 @@ export class T3AcpAgent {
       }
       case "error": {
         const failure = isObject(item) && isObject((item as { failure?: unknown }).failure) ? (item as { failure: Record<string, unknown> }).failure : undefined;
-        if (failure !== undefined && typeof failure.message === "string") active.failureMessage = failure.message;
+        if (failure !== undefined && typeof failure.message === "string") view.failureMessage = failure.message;
         return;
       }
       case "approval_request": {
-        this.sendTool(session, active, context, item);
-        this.handleApproval(session, active, item, context);
+        this.sendTool(session, view, item);
+        this.handleApproval(session, view, item);
         return;
       }
       case "todo_list": {
         const plan = planFromTurnItem(item);
-        if (plan !== undefined) this.notifyUpdate(session, active, context, { sessionUpdate: "plan", entries: plan.entries });
+        if (plan !== undefined) this.notifyUpdate(session, { sessionUpdate: "plan", entries: plan.entries });
         return;
       }
       case "user_message":
@@ -592,29 +818,49 @@ export class T3AcpAgent {
       case "feedback_request":
         return;
       default: {
-        this.sendTool(session, active, context, item);
-        this.fetchFullItem(session, active, item);
+        this.sendTool(session, view, item);
+        this.fetchFullItem(session, view, item);
       }
     }
   }
 
-  private sendTool(
-    session: SessionState,
-    active: ActivePrompt,
-    context: acp.AgentRequestContext<acp.PromptRequest>,
-    item: T3TurnItem,
-  ): void {
-    const descriptor = describeToolItem(item, session.cwd);
-    if (descriptor === undefined) {
+  /**
+   * The editor's tool call id for an item. An approval and the command it gates share the provider's
+   * native item, so both map to whichever card appeared first instead of drawing two cards.
+   */
+  private resolveToolCallId(session: SessionState, item: T3TurnItem, ownId: string): string {
+    const key = nativeItemKey(item);
+    if (key === undefined) return ownId;
+    if (item.type !== "approval_request") session.nativeToolItemsSeen.add(key);
+    const existing = session.nativeToolCalls.get(key);
+    if (existing !== undefined) return existing;
+    session.nativeToolCalls.set(key, ownId);
+    return ownId;
+  }
+
+  private sendTool(session: SessionState, view: TurnView, item: T3TurnItem): void {
+    const described = describeToolItem(item, session.cwd);
+    if (described === undefined) {
       if (typeof item.type === "string") debug(`ignored unsupported turn item ${item.type}`);
       return;
     }
-    const previous = active.toolStates.get(descriptor.toolCallId);
-    active.toolStates.set(descriptor.toolCallId, descriptor);
+    const toolCallId = this.resolveToolCallId(session, item, described.toolCallId);
+    const key = nativeItemKey(item);
+    // Once the gated tool's own item exists, it owns the card; the approval only adds the prompt.
+    if (item.type === "approval_request" && key !== undefined && session.nativeToolItemsSeen.has(key)) return;
+    const previous = view.toolStates.get(toolCallId);
+    // Subscriptions and snapshots leave out output and edit text; keep what a full fetch already showed.
+    const omitted =
+      (item as { outputOmitted?: unknown }).outputOmitted === true || (item.type === "file_change" && item.oldStr === undefined && item.diffStr === undefined);
+    const keepFetched = omitted && described.content === undefined && previous?.content !== undefined && !view.approvalCards.has(toolCallId);
+    const descriptor: ToolCallDescriptor = keepFetched ? { ...described, toolCallId, content: previous.content } : { ...described, toolCallId };
+    if (item.type === "approval_request") view.approvalCards.add(toolCallId);
+    else view.approvalCards.delete(toolCallId);
+    view.toolStates.set(toolCallId, descriptor);
     if (previous === undefined) {
-      this.notifyUpdate(session, active, context, {
+      this.notifyUpdate(session, {
         sessionUpdate: "tool_call",
-        toolCallId: descriptor.toolCallId,
+        toolCallId,
         title: descriptor.title,
         kind: descriptor.kind,
         status: descriptor.status,
@@ -627,32 +873,32 @@ export class T3AcpAgent {
     }
     const contentChanged = JSON.stringify(previous.content) !== JSON.stringify(descriptor.content);
     const locationsChanged = JSON.stringify(previous.locations) !== JSON.stringify(descriptor.locations);
-    if (!contentChanged && !locationsChanged && previous.status === descriptor.status && previous.title === descriptor.title) {
+    const kindChanged = previous.kind !== descriptor.kind;
+    if (!contentChanged && !locationsChanged && !kindChanged && previous.status === descriptor.status && previous.title === descriptor.title) {
       return;
     }
-    this.notifyUpdate(session, active, context, {
+    this.notifyUpdate(session, {
       sessionUpdate: "tool_call_update",
-      toolCallId: descriptor.toolCallId,
+      toolCallId,
       status: descriptor.status,
       title: descriptor.title,
-      ...(contentChanged && descriptor.content !== undefined ? { content: [...descriptor.content] } : {}),
-      ...(locationsChanged && descriptor.locations !== undefined ? { locations: [...descriptor.locations] } : {}),
+      ...(kindChanged ? { kind: descriptor.kind } : {}),
+      // An empty list clears what an earlier item (such as an approval prompt) put on the card.
+      ...(contentChanged ? { content: [...(descriptor.content ?? [])] } : {}),
+      ...(locationsChanged ? { locations: [...(descriptor.locations ?? [])] } : {}),
       ...(descriptor.rawOutput === undefined ? {} : { rawOutput: descriptor.rawOutput }),
     });
   }
 
-  private handleApproval(
-    session: SessionState,
-    active: ActivePrompt,
-    item: T3TurnItem,
-    context: acp.AgentRequestContext<acp.PromptRequest>,
-  ): void {
+  private handleApproval(session: SessionState, view: TurnView, item: T3TurnItem): void {
+    // Lathe can only show a permission prompt inside a turn; mirrored runs are answered in T3.
+    if (view.mirrored) return;
     const requestId = item.requestId;
     if (typeof requestId !== "string") return;
-    let state = active.approvals.get(requestId);
+    let state = view.approvals.get(requestId);
     if (state === undefined) {
       state = { requested: false, resolved: false };
-      active.approvals.set(requestId, state);
+      view.approvals.set(requestId, state);
     }
     if (state.requested || state.resolved) return;
     // Already answered elsewhere (T3's web or mobile app), or replayed from history.
@@ -661,51 +907,52 @@ export class T3AcpAgent {
 
     const descriptor = describeToolItem(item, session.cwd);
     if (descriptor === undefined) return;
+    const toolCallId = this.resolveToolCallId(session, item, descriptor.toolCallId);
+    const key = nativeItemKey(item);
+    const merged = key !== undefined && session.nativeToolItemsSeen.has(key);
     const { options, decisionByOptionId } = approvalOptions(item);
-    const toolCall: acp.ToolCallUpdate = {
-      toolCallId: descriptor.toolCallId,
-      title: descriptor.title,
-      kind: descriptor.kind,
-      status: "pending",
-      ...(descriptor.content === undefined ? {} : { content: [...descriptor.content] }),
-      rawInput: descriptor.rawInput,
-    };
+    // On a merged card, keep the command's own title and content; only mark it as waiting.
+    const toolCall: acp.ToolCallUpdate = merged
+      ? { toolCallId, status: "pending" }
+      : {
+          toolCallId,
+          title: descriptor.title,
+          kind: descriptor.kind,
+          status: "pending",
+          ...(descriptor.content === undefined ? {} : { content: [...descriptor.content] }),
+          rawInput: descriptor.rawInput,
+        };
     // The tool_call notification must reach the editor before a prompt that refers to it.
-    void active.notifications
+    void session.notifications
       .then(() => {
         // Answered elsewhere, or the prompt ended, while earlier updates were being sent.
-        if (state?.resolved === true || active.outcome !== undefined) return undefined;
-        return context.client.request(acp.methods.client.session.requestPermission, { sessionId: session.sessionId, toolCall, options });
+        if (state?.resolved === true || view.outcome !== undefined) return undefined;
+        return session.client.request(acp.methods.client.session.requestPermission, { sessionId: session.sessionId, toolCall, options });
       })
       .then(async (response) => {
-        if (response === undefined || state?.resolved === true || active.outcome !== undefined) return;
+        if (response === undefined || state?.resolved === true || view.outcome !== undefined) return;
         if (response.outcome.outcome === "cancelled") {
-          await this.respondToApproval(session, active, requestId, "cancel");
+          await this.respondToApproval(session, view, requestId, "cancel");
           return;
         }
         const decision = decisionByOptionId.get(response.outcome.optionId);
         if (decision === undefined) {
           warn(`the editor selected an unknown permission option ${response.outcome.optionId}; declining`);
-          await this.respondToApproval(session, active, requestId, "decline");
+          await this.respondToApproval(session, view, requestId, "decline");
           return;
         }
-        await this.respondToApproval(session, active, requestId, decision);
+        await this.respondToApproval(session, view, requestId, decision);
       })
       .catch(async (error: unknown) => {
         warn(`permission prompt failed: ${describeError(error)}`);
-        if (active.outcome !== undefined) return;
+        if (view.outcome !== undefined) return;
         // Otherwise the T3 run would wait on this approval forever.
-        await this.respondToApproval(session, active, requestId, "decline");
+        await this.respondToApproval(session, view, requestId, "decline");
       });
   }
 
-  private async respondToApproval(
-    session: SessionState,
-    active: ActivePrompt,
-    requestId: string,
-    decision: string,
-  ): Promise<void> {
-    const state = active.approvals.get(requestId);
+  private async respondToApproval(session: SessionState, view: TurnView, requestId: string, decision: string): Promise<void> {
+    const state = view.approvals.get(requestId);
     if (state?.resolved === true) return;
     if (state !== undefined) state.resolved = true;
     try {
@@ -715,33 +962,30 @@ export class T3AcpAgent {
     }
   }
 
-  private notifyUpdate(
-    session: SessionState,
-    active: ActivePrompt,
-    context: acp.AgentRequestContext<acp.PromptRequest>,
-    update: acp.SessionUpdate,
-  ): void {
+  /** Updates go out in order per session, including ones sent between prompts. */
+  private notifyUpdate(session: SessionState, update: acp.SessionUpdate): void {
     const notification: acp.SessionNotification = { sessionId: session.sessionId, update };
-    active.notifications = active.notifications
-      .then(() => context.client.notify(acp.methods.client.session.update, notification))
+    session.notifications = session.notifications
+      .then(() => session.client.notify(acp.methods.client.session.update, notification))
       .catch((error: unknown) => {
         warn(`could not send an ACP update: ${describeError(error)}`);
       });
   }
 
-  private finish(session: SessionState, active: ActivePrompt, outcome: RunOutcome): void {
+  private finish(session: SessionState, active: TurnView, outcome: RunOutcome): void {
     if (active.outcome !== undefined) return;
     if (active.cancelRequested) outcome = "cancelled";
     active.outcome = outcome;
     if (active.cancelFallback !== undefined) clearTimeout(active.cancelFallback);
     active.cancelFallback = undefined;
+    this.closeQueuedCard(session, active, outcome);
     if (outcome === "completed" && !active.seenAssistantText && active.lastAssistantMessage !== undefined) {
       const message = active.lastAssistantMessage;
       const tracker = new DeltaTracker();
       active.deltas.set(message.messageId, tracker);
       const delta = tracker.update(message.text);
-      if (delta.length > 0 && active.context !== undefined) {
-        this.notifyUpdate(session, active, active.context, {
+      if (delta.length > 0) {
+        this.notifyUpdate(session, {
           sessionUpdate: "agent_message_chunk",
           content: { type: "text", text: delta },
           messageId: message.messageId,
@@ -761,8 +1005,13 @@ export class T3AcpAgent {
       this.cancelRun(session, active);
       return;
     }
-    // Not dispatched yet: prompt() sees cancelRequested and ends without sending anything.
-    if (!active.dispatched || active.cancelFallback !== undefined) return;
+    // Nothing sent to T3 yet: end the prompt now rather than after the snapshot wait.
+    if (!active.dispatched) {
+      this.finish(session, active, "cancelled");
+      return;
+    }
+    // Dispatch is in flight: stop the thread if T3 never reports the run.
+    if (active.cancelFallback !== undefined) return;
     const timer = setTimeout(() => {
       if (active.runId !== undefined || active.outcome !== undefined) return;
       void this.client.stopThread(session.threadId).catch((error: unknown) => {
@@ -774,6 +1023,13 @@ export class T3AcpAgent {
   }
 
   close(): void {
+    this.closed = true;
+    for (const session of this.sessions.values()) {
+      session.closed = true;
+      session.stream?.interrupt();
+      if (session.lostTimer !== undefined) clearTimeout(session.lostTimer);
+      if (session.retryTimer !== undefined) clearTimeout(session.retryTimer);
+    }
     this.client.close();
   }
 }
