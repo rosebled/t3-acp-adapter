@@ -1,0 +1,214 @@
+import assert from "node:assert/strict";
+import path from "node:path";
+import { test } from "node:test";
+
+import { findProjectForCwd, isActiveRunStatus } from "../src/t3/client.js";
+import {
+  DeltaTracker,
+  approvalOptions,
+  diffHunks,
+  describeToolItem,
+  planFromArtifact,
+  planFromTurnItem,
+  toolStatus,
+  type T3TurnItem,
+} from "../src/t3/map.js";
+
+const cwd = "/Users/me/Projects/zed";
+
+test("maps a running command to an execute tool call", () => {
+  const item: T3TurnItem = {
+    id: "item-1",
+    type: "command_execution",
+    status: "running",
+    input: "npm test\n--watch",
+    output: "ok 1",
+  };
+  const tool = describeToolItem(item, cwd);
+  assert.equal(tool?.kind, "execute");
+  assert.equal(tool?.status, "in_progress");
+  assert.equal(tool?.title, "npm test");
+  assert.deepEqual(tool?.content, [{ type: "content", content: { type: "text", text: "ok 1" } }]);
+  assert.equal(tool?.toolCallId, "t3:item-1");
+});
+
+test("a finished command with a non-zero exit code is failed", () => {
+  const tool = describeToolItem(
+    { id: "c1", type: "command_execution", status: "completed", input: "false", output: "", exitCode: 1 },
+    cwd,
+  );
+  assert.equal(tool?.status, "failed");
+});
+
+test("maps a file change with old and new text to an edit diff", () => {
+  const tool = describeToolItem(
+    {
+      id: "edit-1",
+      type: "file_change",
+      status: "completed",
+      fileName: "src/main.ts",
+      oldStr: "const a = 1;",
+      newStr: "const a = 2;",
+    },
+    cwd,
+  );
+  assert.equal(tool?.kind, "edit");
+  assert.equal(tool?.status, "completed");
+  assert.deepEqual(tool?.locations, [{ path: path.join(cwd, "src/main.ts") }]);
+  assert.deepEqual(tool?.content, [
+    {
+      type: "diff",
+      path: path.join(cwd, "src/main.ts"),
+      oldText: "const a = 1;",
+      newText: "const a = 2;",
+    },
+  ]);
+});
+
+test("maps a file change with only a diff string to text content", () => {
+  const tool = describeToolItem({ id: "edit-2", type: "file_change", status: "running", fileName: "/tmp/x.ts", diffStr: "@@ -1 +1 @@" }, cwd);
+  assert.deepEqual(tool?.locations, [{ path: "/tmp/x.ts" }]);
+  assert.equal(tool?.content?.[0]?.type, "content");
+});
+
+test("maps searches and dynamic tools", () => {
+  const search = describeToolItem({ id: "s1", type: "file_search", status: "running", pattern: "foo" }, cwd);
+  assert.equal(search?.kind, "search");
+  assert.match(search?.title ?? "", /foo/);
+  const web = describeToolItem({ id: "w1", type: "web_search", status: "completed", patterns: ["t3"] }, cwd);
+  assert.equal(web?.kind, "fetch");
+  const dynamic = describeToolItem({ id: "d1", type: "dynamic_tool", status: "completed", toolName: "mcp.tool", input: { a: 1 }, output: { b: 2 } }, cwd);
+  assert.equal(dynamic?.kind, "other");
+  assert.equal(dynamic?.title, "mcp.tool");
+});
+
+test("leaves assistant text out of tool calls", () => {
+  assert.equal(describeToolItem({ id: "a1", type: "assistant_message", text: "hello" }, cwd), undefined);
+  assert.equal(describeToolItem({ id: "u1", type: "user_message", text: "hi" }, cwd), undefined);
+});
+
+test("builds ACP permission options from T3 approval decisions", () => {
+  const item: T3TurnItem = {
+    id: "ap1",
+    type: "approval_request",
+    status: "waiting",
+    requestId: "request-1",
+    requestKind: "command",
+    prompt: "Run rm -rf build?",
+    options: [
+      { decision: "accept", label: "Run it" },
+      { decision: "decline", label: "No" },
+    ],
+  };
+  const tool = describeToolItem(item, cwd);
+  assert.equal(tool?.kind, "execute");
+  assert.equal(tool?.toolCallId, "approval:request-1");
+  const { options, decisionByOptionId } = approvalOptions(item);
+  assert.equal(options.length, 2);
+  assert.equal(options[0]?.name, "Run it");
+  assert.equal(options[0]?.kind, "allow_once");
+  assert.equal(options[1]?.kind, "reject_once");
+  assert.equal(decisionByOptionId.get(options[0]!.optionId), "accept");
+});
+
+test("defaults approval options when T3 sends none", () => {
+  const { options, decisionByOptionId } = approvalOptions({ type: "approval_request", requestId: "r" });
+  assert.deepEqual(options.map((option) => option.kind).sort(), ["allow_once", "reject_once"]);
+  assert.equal(decisionByOptionId.size, 2);
+});
+
+test("maps todo lists to ACP plan entries", () => {
+  const plan = planFromTurnItem({
+    type: "todo_list",
+    steps: [
+      { text: "Read code", status: "completed" },
+      { text: "Edit code", status: "running" },
+      { text: "Test", status: "pending" },
+    ],
+  });
+  assert.deepEqual(plan?.entries.map((entry) => [entry.content, entry.status]), [
+    ["Read code", "completed"],
+    ["Edit code", "in_progress"],
+    ["Test", "pending"],
+  ]);
+  assert.equal(planFromTurnItem({ type: "proposed_plan" }), undefined);
+});
+
+test("maps a todo_list plan artifact", () => {
+  const plan = planFromArtifact({ kind: "todo_list", steps: [{ text: "Ship", status: "pending" }] });
+  assert.equal(plan?.entries[0]?.content, "Ship");
+  assert.equal(planFromArtifact({ kind: "proposed_plan", markdown: "x" }), undefined);
+});
+
+test("delta tracker emits only new text", () => {
+  const tracker = new DeltaTracker();
+  assert.equal(tracker.update("Hel"), "Hel");
+  assert.equal(tracker.update("Hello"), "lo");
+  assert.equal(tracker.update("Hello"), "");
+  assert.equal(tracker.update("Hello world"), " world");
+  assert.equal(tracker.value, "Hello world");
+});
+
+test("delta tracker never loses text on shorter or rewritten updates", () => {
+  const tracker = new DeltaTracker();
+  assert.equal(tracker.update("abc"), "abc");
+  assert.equal(tracker.update("xyz123"), "xyz123");
+  const shrinking = new DeltaTracker();
+  assert.equal(shrinking.update("Hello world"), "Hello world");
+  assert.equal(shrinking.update("Hello"), "");
+  assert.equal(shrinking.update("Hello world!"), "!");
+});
+
+test("an answered approval request is no longer pending", () => {
+  const item: T3TurnItem = { id: "a1", type: "approval_request", requestId: "r1", status: "completed", prompt: "Run ls" };
+  assert.equal(describeToolItem(item, cwd)?.status, "completed");
+});
+
+test("status mapping covers T3's item statuses", () => {
+  assert.equal(toolStatus("pending"), "pending");
+  assert.equal(toolStatus("waiting"), "in_progress");
+  assert.equal(toolStatus("cancelled"), "failed");
+  assert.equal(toolStatus("idle"), "pending");
+});
+
+test("finds the deepest project containing the folder", () => {
+  const projects = [
+    { id: "parent", title: "Projects", workspaceRoot: "/Users/me/Projects" },
+    { id: "exact", title: "zed", workspaceRoot: "/Users/me/Projects/zed" },
+    { id: "other", title: "other", workspaceRoot: "/Users/me/Projects/t3-acp" },
+  ];
+  assert.equal(findProjectForCwd(projects, "/Users/me/Projects/zed")?.id, "exact");
+  assert.equal(findProjectForCwd(projects, "/Users/me/Projects/zed/crates/gpui")?.id, "exact");
+  assert.equal(findProjectForCwd(projects, "/Users/me/Projects/other")?.id, "parent");
+  assert.equal(findProjectForCwd(projects, "/tmp"), undefined);
+});
+
+test("run statuses that mean a queue is needed", () => {
+  assert.equal(isActiveRunStatus("running"), true);
+  assert.equal(isActiveRunStatus("waiting"), true);
+  assert.equal(isActiveRunStatus("completed"), false);
+  assert.equal(isActiveRunStatus(undefined), false);
+});
+
+test("turns a unified diff into per-hunk diff content", () => {
+  const diff = [
+    "--- a/notes.txt",
+    "+++ b/notes.txt",
+    "@@ -1,3 +1,3 @@",
+    " first",
+    "-hello",
+    "+goodbye",
+    " last",
+    "@@ -10,1 +10,2 @@",
+    " ten",
+    "+eleven",
+  ].join("\n");
+  assert.deepEqual(diffHunks(diff), [
+    { oldText: "first\nhello\nlast", newText: "first\ngoodbye\nlast" },
+    { oldText: "ten", newText: "ten\neleven" },
+  ]);
+  const tool = describeToolItem({ id: "f1", type: "file_change", fileName: "notes.txt", status: "completed", diffStr: diff }, cwd);
+  assert.equal(tool?.content?.length, 2);
+  assert.equal(tool?.content?.[0]?.type, "diff");
+  assert.deepEqual(diffHunks("not a diff at all"), []);
+});

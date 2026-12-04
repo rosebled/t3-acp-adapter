@@ -1,0 +1,276 @@
+import { randomUUID } from "node:crypto";
+import { promises as fs } from "node:fs";
+import path from "node:path";
+
+import { debug, describeError, info } from "../log.js";
+import type { ServerAuth } from "./auth.js";
+import { T3RpcSocket, type RpcStream } from "./socket.js";
+
+export interface ModelSelection {
+  readonly instanceId: string;
+  readonly model: string;
+  readonly options?: unknown;
+}
+
+export interface T3Project {
+  readonly id: string;
+  readonly title: string;
+  readonly workspaceRoot: string;
+  readonly defaultModelSelection?: ModelSelection | null;
+  readonly archivedAt?: string | null;
+  readonly deletedAt?: string | null;
+}
+
+export interface T3Settings {
+  readonly defaultModelSelection?: ModelSelection | null;
+  readonly fallbackModelSelection?: ModelSelection | null;
+  readonly defaultRuntimeMode?: string;
+}
+
+export interface ThreadCreateInput {
+  readonly projectId: string;
+  readonly title: string;
+  readonly modelSelection: ModelSelection;
+  readonly runtimeMode: string;
+  readonly interactionMode: string;
+}
+
+export type RuntimeMode = "approval-required" | "auto-accept-edits" | "auto" | "full-access";
+
+export interface T3StreamHandle {
+  readonly done: Promise<void>;
+  interrupt(): void;
+}
+
+const ACTIVE_RUN_STATUSES = new Set(["preparing", "queued", "starting", "running", "waiting"]);
+
+export function isActiveRunStatus(status: unknown): boolean {
+  return typeof status === "string" && ACTIVE_RUN_STATUSES.has(status);
+}
+
+/** Picks the project whose workspace root equals `cwd` or contains it, preferring the deepest root. */
+export function findProjectForCwd(projects: ReadonlyArray<T3Project>, cwd: string): T3Project | undefined {
+  const resolvedCwd = path.resolve(cwd);
+  const candidates: Array<{ project: T3Project; root: string }> = [];
+  for (const project of projects) {
+    if (project.deletedAt != null) continue;
+    const root = path.resolve(project.workspaceRoot);
+    const matches = resolvedCwd === root || resolvedCwd.startsWith(root.endsWith(path.sep) ? root : `${root}${path.sep}`);
+    if (matches) candidates.push({ project, root });
+  }
+  candidates.sort((left, right) => right.root.length - left.root.length);
+  return candidates[0]?.project;
+}
+
+/** Realpath where possible so a symlinked folder still matches the project T3 registered. */
+export async function canonicalPath(input: string): Promise<string> {
+  try {
+    return await fs.realpath(input);
+  } catch {
+    return path.resolve(input);
+  }
+}
+
+export class T3Client {
+  private socket: T3RpcSocket | undefined;
+  private connecting: Promise<T3RpcSocket> | undefined;
+
+  constructor(private readonly auth: ServerAuth) {}
+
+  get serverUrl(): string {
+    return this.auth.serverUrl;
+  }
+
+  connect(): Promise<T3RpcSocket> {
+    if (this.socket?.isOpen === true) return Promise.resolve(this.socket);
+    // Concurrent callers share one attempt so no second socket is opened and orphaned.
+    this.connecting ??= this.openSocket().finally(() => {
+      this.connecting = undefined;
+    });
+    return this.connecting;
+  }
+
+  private async openSocket(): Promise<T3RpcSocket> {
+    this.socket?.close();
+    this.socket = undefined;
+    const ticket = await this.auth.websocketTicket();
+    const socket = new T3RpcSocket(T3RpcSocket.urlFor(this.auth.serverUrl, ticket));
+    await socket.open();
+    this.socket = socket;
+    debug("connected to the T3 server");
+    return socket;
+  }
+
+  close(): void {
+    this.socket?.close();
+    this.socket = undefined;
+  }
+
+  private async rpc<T>(tag: string, payload: unknown): Promise<T> {
+    const socket = await this.connect();
+    try {
+      return await socket.request<T>(tag, payload);
+    } catch (error) {
+      // A closed socket is retried once on a fresh ticket.
+      if (this.socket === socket && !socket.isOpen) {
+        this.socket = undefined;
+        const retry = await this.connect();
+        return retry.request<T>(tag, payload);
+      }
+      throw error;
+    }
+  }
+
+  async stream(tag: string, payload: unknown, onValues: (values: ReadonlyArray<unknown>) => void): Promise<RpcStream> {
+    const socket = await this.connect();
+    return socket.stream(tag, payload, onValues);
+  }
+
+  async dispatch(command: Record<string, unknown>): Promise<number> {
+    const result = await this.rpc<{ sequence?: unknown }>("orchestration.dispatchCommand", command);
+    return typeof result.sequence === "number" ? result.sequence : 0;
+  }
+
+  async createThread(input: ThreadCreateInput): Promise<string> {
+    const threadId = randomUUID();
+    const commandId = randomUUID();
+    await this.dispatch({
+      type: "thread.create",
+      commandId,
+      threadId,
+      projectId: input.projectId,
+      title: input.title,
+      modelSelection: input.modelSelection,
+      runtimeMode: input.runtimeMode,
+      interactionMode: input.interactionMode,
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    info(`created T3 thread ${threadId}`);
+    return threadId;
+  }
+
+  async dispatchMessage(threadId: string, text: string, options: { messageId: string; queue: boolean }): Promise<void> {
+    await this.dispatch({
+      type: "message.dispatch",
+      commandId: randomUUID(),
+      threadId,
+      messageId: options.messageId,
+      text,
+      attachments: [],
+      createdBy: "user",
+      creationSource: "web",
+      dispatchMode: { type: options.queue ? "queue_after_active" : "start_immediately" },
+    });
+  }
+
+  async interruptRun(threadId: string, runId: string, reason = "Cancelled from the editor"): Promise<void> {
+    await this.dispatch({
+      type: "run.interrupt",
+      commandId: randomUUID(),
+      threadId,
+      runId,
+      reason,
+    });
+  }
+
+  async stopThread(threadId: string, reason = "Cancelled from the editor"): Promise<void> {
+    await this.dispatch({
+      type: "thread.stop",
+      commandId: randomUUID(),
+      threadId,
+      reason,
+    });
+  }
+
+  async respondToRuntimeRequest(
+    threadId: string,
+    requestId: string,
+    decision: string,
+  ): Promise<void> {
+    await this.dispatch({
+      type: "runtime-request.respond",
+      commandId: randomUUID(),
+      threadId,
+      requestId,
+      decision,
+    });
+  }
+
+  /** The full turn item; subscriptions omit file-change text and command output. */
+  async turnItem(threadId: string, itemId: string): Promise<unknown> {
+    const result = await this.rpc<{ item?: unknown }>("orchestration.getTurnItem", { threadId, itemId });
+    return result?.item ?? undefined;
+  }
+
+  async archiveThread(threadId: string): Promise<void> {
+    await this.dispatch({ type: "thread.archive", commandId: randomUUID(), threadId });
+  }
+
+  subscribeThread(threadId: string, onValues: (values: ReadonlyArray<unknown>) => void): Promise<RpcStream> {
+    return this.stream("orchestration.subscribeThread", { threadId }, onValues);
+  }
+
+  private async authorizedFetch(pathname: string, init: RequestInit = {}): Promise<Response> {
+    const headers = await this.auth.headers();
+    let response = await fetch(`${this.auth.serverUrl}${pathname}`, { ...init, headers: { ...headers, ...(init.headers ?? {}) } });
+    if (response.status === 401 || response.status === 403) {
+      await this.auth.invalidate();
+      const retryHeaders = await this.auth.headers();
+      response = await fetch(`${this.auth.serverUrl}${pathname}`, { ...init, headers: { ...retryHeaders, ...(init.headers ?? {}) } });
+    }
+    return response;
+  }
+
+  async projects(): Promise<T3Project[]> {
+    try {
+      const response = await this.authorizedFetch("/api/projects");
+      if (response.ok) {
+        const body = (await response.json()) as { projects?: unknown };
+        if (Array.isArray(body.projects)) return body.projects as T3Project[];
+      } else {
+        debug(`GET /api/projects returned ${response.status}; reading the shell snapshot instead`);
+      }
+    } catch (error) {
+      debug(`GET /api/projects failed: ${describeError(error)}`);
+    }
+    return this.projectsFromShell();
+  }
+
+  private async projectsFromShell(): Promise<T3Project[]> {
+    const values: unknown[] = [];
+    let snapshotResolve: (() => void) | undefined;
+    const snapshotArrived = new Promise<void>((resolve) => {
+      snapshotResolve = resolve;
+    });
+    const stream = await this.stream("orchestration.subscribeShell", {}, (chunk) => {
+      values.push(...chunk);
+      if (values.some((item) => (item as { kind?: unknown }).kind === "snapshot")) snapshotResolve?.();
+    });
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, 15_000);
+      timer.unref();
+    });
+    // Ending early (closed socket or server error) must not wait out the timeout or go unobserved.
+    const ended = stream.done.then(
+      () => undefined,
+      (error: unknown) => debug(`shell subscription failed: ${describeError(error)}`),
+    );
+    await Promise.race([snapshotArrived, timeout, ended]);
+    clearTimeout(timer);
+    stream.interrupt();
+    const snapshot = values.find((item) => (item as { kind?: unknown }).kind === "snapshot") as
+      | { snapshot?: { projects?: unknown } }
+      | undefined;
+    const projects = snapshot?.snapshot?.projects;
+    return Array.isArray(projects) ? (projects as T3Project[]) : [];
+  }
+
+  async settings(): Promise<T3Settings> {
+    const config = await this.rpc<{ settings?: T3Settings }>("server.getConfig", {});
+    return config?.settings ?? {};
+  }
+}

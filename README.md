@@ -6,27 +6,36 @@ Use [T3 Code](https://github.com/pingdotgg/t3code) threads from any editor that 
 
 `t3-acp` is a small adapter that the editor starts as an ACP agent. It forwards prompts, replies, tool calls and permission prompts between the editor's agent panel and your local T3 server, so the same thread stays live in T3's web and mobile apps.
 
-> **Status:** early work in progress. Nothing usable yet.
+> **Status:** early. Works for chatting with T3 threads from the editor: streaming replies, thinking, tool calls, file edits as diffs, approval prompts and cancel. Resuming existing threads, model pickers and subagents are not done yet.
 
-## Planned
+## Usage
 
-- New editor sessions create T3 threads in the project matching the editor's folder.
-- Streaming replies, thinking and tool calls; permission prompts both ways; cancel.
-- List and resume existing T3 threads, including ones started from your phone.
-- Provider, model and effort exposed as ACP config options; slash commands and plans.
-- T3 delegate threads shown as nested subagents.
-- Rewinding to an earlier message mapped to T3's checkpoint rollback.
-- Edit diffs sent as ACP diff content, so an editor can offer accept/reject review of T3's edits.
+Build it, then point an editor that speaks ACP at the built entry point (or at the `t3-acp` bin once installed):
 
-## Setup (planned)
+```sh
+npm install
+npm run build
+npm test
+```
 
 ```json
 "agent_servers": {
-  "T3": { "type": "custom", "command": "t3-acp", "args": [] }
+  "T3": {
+    "type": "custom",
+    "command": "node",
+    "args": ["/path/to/t3-acp/dist/src/main.js"]
+  }
 }
 ```
 
-The adapter signs in to the T3 server on `127.0.0.1:3773` with a pairing credential from the `t3` CLI.
+A new editor session creates a T3 thread in the project whose folder contains the editor's workspace, then streams replies, thinking, tool calls, file edits and approval prompts from T3 into the editor. Pass `--provider <instanceId> --model <id>` to override the project's default model. The adapter pairs with the local T3 server (`http://127.0.0.1:3773`) using least-privilege scopes, saves the credential in `~/.config/t3-acp/credentials.json` (mode 0600) and re-pairs when the server rejects it; set `T3_ACP_SERVER_URL` or `T3_ACP_CLI` to use another server or CLI. `npm run smoke` runs an end-to-end check against a real local server and archives the thread it creates.
+
+## Not done yet
+
+- List and resume existing T3 threads, including ones started from your phone.
+- Provider, model and effort exposed as ACP config options; slash commands.
+- T3 delegate threads shown as nested subagents.
+- Rewinding to an earlier message mapped to T3's checkpoint rollback.
 
 ## Why
 

@@ -1,0 +1,29 @@
+{
+  "name": "t3-acp",
+  "version": "0.1.0",
+  "description": "Drive T3 Code threads from any editor that speaks the Agent Client Protocol",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "t3-acp": "dist/src/main.js"
+  },
+  "main": "dist/src/main.js",
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node -e \"try{require('node:fs').chmodSync('dist/src/main.js',0o755)}catch{}\"",
+    "test": "npm run build && node --test dist/test/*.test.js",
+    "smoke": "npm run build && node dist/scripts/smoke.js"
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "^2.12.1"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2"
+  }
+}
