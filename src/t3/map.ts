@@ -115,18 +115,17 @@ function fileChangePaths(item: T3TurnItem, cwd: string): string[] {
 export function diffHunks(diff: string): Array<{ oldText: string; newText: string }> {
   const hunks: Array<{ oldText: string; newText: string }> = [];
   const lines = diff.split(/\r?\n/);
-  let headers = 0;
+  let fileHeaders = 0;
+  let gitHeaders = 0;
   let index = 0;
   while (index < lines.length) {
     const line = lines[index]!;
     const header = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(line);
     if (header === null) {
-      if (line.startsWith("--- ")) {
-        headers++;
-        if (headers > 1) return [];
-      } else if (line.length > 0 && !line.startsWith("+++ ") && !line.startsWith("diff ") && !line.startsWith("index ") && !line.startsWith("\\")) {
-        return [];
-      }
+      // Header lines between hunks (git's "new file mode", "rename from", "index", ...) are skipped.
+      if (line.startsWith("--- ")) fileHeaders++;
+      if (line.startsWith("diff --git ")) gitHeaders++;
+      if (fileHeaders > 1 || gitHeaders > 1) return [];
       index++;
       continue;
     }

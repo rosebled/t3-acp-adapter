@@ -221,3 +221,8 @@ test("diff parsing uses hunk line counts and refuses multi-file diffs", () => {
   const twoFiles = ["--- a/a.ts", "+++ b/a.ts", "@@ -1,1 +1,1 @@", "-foo", "+bar", "--- a/b.ts", "+++ b/b.ts", "@@ -1,1 +1,1 @@", "-baz", "+qux"].join("\n");
   assert.deepEqual(diffHunks(twoFiles), []);
 });
+
+test("diff parsing accepts git's extended headers for a new file", () => {
+  const diff = ["diff --git a/a.ts b/a.ts", "new file mode 100644", "index 0000000..e69de29", "--- /dev/null", "+++ b/a.ts", "@@ -0,0 +1,1 @@", "+hello"].join("\n");
+  assert.deepEqual(diffHunks(diff), [{ oldText: "", newText: "hello" }]);
+});

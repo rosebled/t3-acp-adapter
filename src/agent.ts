@@ -282,8 +282,9 @@ export class T3AcpAgent {
         this.finish(session, active, "cancelled");
       }
       if (active.outcome === undefined) {
-        await this.client.dispatchMessage(session.threadId, text, { messageId: active.messageId, queue });
+        // Set before awaiting, so a cancel during the dispatch call arms the stop fallback.
         active.dispatched = true;
+        await this.client.dispatchMessage(session.threadId, text, { messageId: active.messageId, queue });
         debug(`dispatched ${active.messageId} (${queue ? "queued" : "starting"})`);
       }
       const outcome = await active.outcomePromise;
@@ -472,8 +473,9 @@ export class T3AcpAgent {
     void primary
       .catch(() => (queued ? this.client.interruptRun(session.threadId, runId) : this.client.cancelQueuedRun(session.threadId, runId)))
       .catch((error: unknown) => {
-        // A run still preparing accepts neither; retry briefly until it starts or ends.
-        if (attempt >= 5 || active.outcome !== undefined) {
+        if (active.outcome !== undefined) return;
+        // A run still preparing (cold start, worktree setup) accepts neither; keep trying until it starts or ends.
+        if (attempt >= 120) {
           warn(`could not cancel the T3 run: ${describeError(error)}`);
           return;
         }
@@ -671,7 +673,7 @@ export class T3AcpAgent {
         return context.client.request(acp.methods.client.session.requestPermission, { sessionId: session.sessionId, toolCall, options });
       })
       .then(async (response) => {
-        if (response === undefined || state?.resolved === true) return;
+        if (response === undefined || state?.resolved === true || active.outcome !== undefined) return;
         if (response.outcome.outcome === "cancelled") {
           await this.respondToApproval(session, active, requestId, "cancel");
           return;
