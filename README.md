@@ -30,7 +30,7 @@ Then add it to your editor's settings (in Zed, `~/.config/zed/settings.json`):
 
 ```json
 "agent_servers": {
-  "T3": {
+  "T3 Code": {
     "type": "custom",
     "command": "/absolute/path/to/node",
     "args": ["/absolute/path/to/t3-acp-adapter/dist/src/main.js"]
@@ -40,7 +40,7 @@ Then add it to your editor's settings (in Zed, `~/.config/zed/settings.json`):
 
 Use absolute paths. Editors opened from the Dock or a launcher often don't get your shell's `PATH`, so `"command": "node"` can fail, especially with nvm or other version managers. Run `which node` to get the path.
 
-Open the agent panel, pick **T3** from the new-thread menu, and send a prompt. You don't need to sign in. On first use the adapter runs `t3 auth pairing create` with least-privilege scopes and saves the credential in `~/.config/t3-acp-adapter/credentials.json` (mode 0600). If the server later rejects that credential, the adapter pairs again.
+Open the agent panel, pick **T3 Code** from the new-thread menu, and send a prompt. You don't need to sign in. On first use the adapter runs `t3 auth pairing create` with least-privilege scopes and saves the credential in `~/.config/t3-acp-adapter/credentials.json` (mode 0600). If the server later rejects that credential, the adapter pairs again.
 
 To update, run `git pull && npm run build`, then restart the agent (in Zed or Lathe, use **Reload Agent** in the panel's ⋯ menu, or restart the editor).
 
