@@ -12,6 +12,7 @@ import type { RpcStream } from "../src/t3/socket.js";
 const THREAD = "thread-1";
 
 interface Subscription {
+  readonly threadId: string;
   readonly onValues: (values: ReadonlyArray<unknown>) => void;
   readonly fail: (error: Error) => void;
   interrupted: boolean;
@@ -24,6 +25,12 @@ class FakeT3 {
   readonly dispatched: Array<{ messageId: string; queue: boolean; text: string }> = [];
   readonly responses: Array<{ requestId: string; decision: string }> = [];
   readonly cancelledQueued: string[] = [];
+  readonly interrupted: Array<{ threadId: string; runId: string }> = [];
+  readonly stoppedSubagents: Array<{ threadId: string; runId: string; subagentId: string }> = [];
+  /** The thread each approval answer went to, in order. */
+  readonly responseThreads: string[] = [];
+  /** Other threads' snapshots, such as subagent threads, by id; the session's own thread uses the fields above. */
+  readonly otherThreads = new Map<string, { runs?: Array<Record<string, unknown>>; turnItems?: Array<Record<string, unknown>>; thread?: Record<string, unknown> }>();
   runs: Array<Record<string, unknown>> = [];
   turnItems: Array<Record<string, unknown>> = [];
   visibleTurnItems: Array<Record<string, unknown>> | undefined;
@@ -91,11 +98,14 @@ class FakeT3 {
           fail = rej;
           resolve = res;
         });
-        const subscription: Subscription = { onValues, fail, interrupted: false };
+        const subscription: Subscription = { threadId, onValues, fail, interrupted: false };
+        const other = this.otherThreads.get(threadId);
         this.subscriptions.push(subscription);
         if (this.dropBeforeSnapshot > 0) {
           this.dropBeforeSnapshot -= 1;
           setTimeout(() => fail(new Error("subscription rejected")), 5);
+        } else if (other !== undefined) {
+          queueMicrotask(() => onValues([{ kind: "snapshot", projection: { runs: other.runs ?? [], turnItems: other.turnItems ?? [], ...(other.thread === undefined ? {} : { thread: other.thread }) } }]));
         } else if (!this.holdSnapshot) {
           queueMicrotask(() =>
             onValues([
@@ -124,14 +134,20 @@ class FakeT3 {
         this.dispatched.push({ ...options, text });
         queueMicrotask(() => this.onDispatch(options.messageId, options.queue));
       },
-      interruptRun: async () => {},
+      interruptRun: async (threadId: string, runId: string) => {
+        this.interrupted.push({ threadId, runId });
+      },
+      stopSubagent: async (threadId: string, runId: string, subagentId: string) => {
+        this.stoppedSubagents.push({ threadId, runId, subagentId });
+      },
       cancelQueuedRun: async (_threadId: string, runId: string) => {
         this.cancelledQueued.push(runId);
         this.emit({ type: "run.updated", payload: { id: runId, status: "cancelled" } });
       },
       stopThread: async () => {},
-      respondToRuntimeRequest: async (_threadId: string, requestId: string, decision: string) => {
+      respondToRuntimeRequest: async (threadId: string, requestId: string, decision: string) => {
         this.responses.push({ requestId, decision });
+        this.responseThreads.push(threadId);
       },
       turnItem: async (_threadId: string, itemId: string) => {
         this.turnItemCalls += 1;
@@ -142,10 +158,22 @@ class FakeT3 {
     } as unknown as T3Api;
   }
 
+  /** The newest subscription to the session's own thread (not a subagent thread). */
   get live(): Subscription {
-    const subscription = this.subscriptions.at(-1);
+    const subscription = this.subscriptions.findLast((candidate) => !this.otherThreads.has(candidate.threadId));
     assert.ok(subscription, "no thread subscription");
     return subscription;
+  }
+
+  /** The newest subscription to `threadId`. */
+  watching(threadId: string): Subscription {
+    const subscription = this.subscriptions.findLast((candidate) => candidate.threadId === threadId);
+    assert.ok(subscription, `no subscription to ${threadId}`);
+    return subscription;
+  }
+
+  emitTo(threadId: string, event: Record<string, unknown>): void {
+    this.watching(threadId).onValues([{ kind: "event", event }]);
   }
 
   emit(event: Record<string, unknown>): void {
@@ -159,6 +187,8 @@ class FakeT3 {
 
 interface Editor {
   readonly updates: acp.SessionUpdate[];
+  /** Every update with the session it was sent for. */
+  readonly notifications: acp.SessionNotification[];
   readonly permissionRequests: acp.RequestPermissionRequest[];
   permissionAnswer: (request: acp.RequestPermissionRequest, signal: AbortSignal) => acp.RequestPermissionResponse | Promise<acp.RequestPermissionResponse>;
   /** Permission prompts the adapter took back before they were answered. */
@@ -168,11 +198,13 @@ interface Editor {
 async function withAgent(
   fake: FakeT3,
   body: (context: acp.ClientContext, editor: Editor, agent: T3AcpAgent) => Promise<void>,
-  options: { reconnectGraceMs?: number; ignoreReplayedChoicesMs?: number } = {},
+  options: { reconnectGraceMs?: number; ignoreReplayedChoicesMs?: number; subagents?: boolean } = {},
 ): Promise<void> {
-  const agent = new T3AcpAgent({ ignoreReplayedChoicesMs: 0, ...options }, fake.api());
+  const { subagents, ...agentOptions } = options;
+  const agent = new T3AcpAgent({ ignoreReplayedChoicesMs: 0, ...agentOptions }, fake.api());
   const editor: Editor = {
     updates: [],
+    notifications: [],
     permissionRequests: [],
     withdrawn: 0,
     permissionAnswer: (request) => ({ outcome: { outcome: "selected", optionId: request.options[0]!.optionId } }),
@@ -180,6 +212,7 @@ async function withAgent(
   const app = acp.client({ name: "test-editor" });
   app.onNotification(acp.methods.client.session.update, (context) => {
     editor.updates.push(context.params.update);
+    editor.notifications.push(context.params);
   });
   app.onRequest(acp.methods.client.session.requestPermission, (context) => {
     editor.permissionRequests.push(context.params);
@@ -190,7 +223,7 @@ async function withAgent(
   });
   try {
     await app.connectWith(agent.app(), async (context) => {
-      await context.request(acp.methods.agent.initialize, { protocolVersion: 1, clientCapabilities: {} });
+      await context.request(acp.methods.agent.initialize, { protocolVersion: 1, clientCapabilities: subagents === true ? { subagents: {} } : {} });
       await body(context, editor, agent);
     });
   } finally {
@@ -1859,4 +1892,349 @@ test("an open status other than pending does not settle an approval", async () =
     await waitFor(() => fake.responses.length === 1);
     assert.equal(editor.permissionRequests.length, 1);
   });
+});
+
+const CHILD = "thread:subagent:child-1";
+
+function subagentItem(status: string, fields: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    id: "task-item-1",
+    type: "subagent",
+    status,
+    title: "Check the docs",
+    subagentId: "node:task-1",
+    origin: "app_owned",
+    driver: "codex",
+    childThreadId: CHILD,
+    prompt: "Read the docs and report back.",
+    result: null,
+    ...fields,
+  };
+}
+
+function isFinished(state: acp.StateUpdate | null | undefined): boolean {
+  return state?.state === "idle" && (state as { stopReason?: unknown }).stopReason === "end_turn";
+}
+
+function updatesFor(editor: Editor, sessionId: string): acp.SessionUpdate[] {
+  return editor.notifications.filter((notification) => notification.sessionId === sessionId).map((notification) => notification.update);
+}
+
+test("a T3 subagent becomes an ACP subagent session that streams its own thread", async () => {
+  const fake = new FakeT3();
+  fake.otherThreads.set(CHILD, {
+    runs: [{ id: "child-run", status: "running" }],
+    turnItems: [
+      { id: "child-u", type: "user_message", runId: "child-run", ordinal: 1, status: "completed", text: "Read the docs and report back." },
+      { id: "child-a", type: "assistant_message", runId: "child-run", ordinal: 2, status: "running", text: "Reading." },
+    ],
+    thread: { id: CHILD, title: "Docs check" },
+  });
+  await withAgent(
+    fake,
+    async (context, editor) => {
+      const sessionId = await newSession(context, fake);
+      let finishParent: () => void = () => {};
+      runOnDispatch(fake, "run-1", () => {
+        fake.item("run-1", subagentItem("running"));
+        finishParent = () => {
+          fake.item("run-1", subagentItem("completed", { result: "All good." }));
+          fake.emit({ type: "run.updated", payload: { id: "run-1", status: "completed" } });
+        };
+      });
+      const reply = prompt(context, sessionId, "delegate it");
+      await waitFor(() => updatesFor(editor, CHILD).some((update) => update.sessionUpdate === "agent_message_chunk"));
+
+      const parentUpdates = updatesFor(editor, sessionId);
+      const announce = parentUpdates.find((update) => update.sessionUpdate === "subagent_update") as acp.SubagentUpdate | undefined;
+      assert.equal(announce?.sessionId, CHILD);
+      assert.equal(announce?.title, "Check the docs");
+      assert.deepEqual(announce?.state, { state: "running" });
+      assert.deepEqual(announce?.capabilities, { cancel: {} }, "a delegated task can be stopped");
+      const outgoing = parentUpdates.find((update) => update.sessionUpdate === "session_message" && update.recipientSessionId === CHILD) as acp.SessionMessage | undefined;
+      assert.equal(outgoing?.senderSessionId, sessionId);
+      assert.deepEqual(outgoing?.content, [{ type: "text", text: "Read the docs and report back." }]);
+      assert.ok(
+        parentUpdates.indexOf(announce as acp.SessionUpdate) < parentUpdates.indexOf(outgoing as acp.SessionUpdate),
+        "the child is announced before the message that draws its card",
+      );
+      assert.ok(
+        editor.notifications.findIndex((notification) => notification.sessionId === CHILD) >
+          editor.notifications.findIndex((notification) => notification.update.sessionUpdate === "subagent_update"),
+        "nothing reaches the child before it is announced",
+      );
+
+      // The child's prompt is the parent's message to it, linked both ways; no user message is shown.
+      const childUpdates = updatesFor(editor, CHILD);
+      const info = childUpdates.find((update) => update.sessionUpdate === "session_info_update") as acp.SessionInfoUpdate | undefined;
+      assert.equal(info?.title, "Docs check", "the subagent's own view gets its T3 title");
+      assert.equal(childUpdates.some((update) => update.sessionUpdate === "user_message_chunk"), false);
+      const incoming = childUpdates.find((update) => update.sessionUpdate === "session_message") as acp.SessionMessage | undefined;
+      assert.equal(incoming?.messageId, "child-u");
+      assert.equal(incoming?.senderSessionId, sessionId);
+      assert.equal(incoming?.senderMessageId, outgoing?.messageId);
+      await waitFor(() =>
+        updatesFor(editor, sessionId).some((update) => update.sessionUpdate === "session_message" && update.recipientMessageId === "child-u"),
+      );
+
+      fake.emitTo(CHILD, { type: "turn-item.updated", runId: "child-run", payload: { id: "child-a", type: "assistant_message", runId: "child-run", status: "completed", text: "Reading. Done." } });
+      await waitFor(() => updatesFor(editor, CHILD).filter((update) => update.sessionUpdate === "agent_message_chunk").length === 2);
+
+      finishParent();
+      assert.equal((await reply).stopReason, "end_turn");
+      const last = updatesFor(editor, sessionId).filter((update) => update.sessionUpdate === "subagent_update").at(-1) as acp.SubagentUpdate;
+      assert.deepEqual(last.state, { state: "idle", stopReason: "end_turn" });
+      assert.equal(last.capabilities, null, "a finished task can no longer be stopped");
+      assert.equal(
+        updatesFor(editor, sessionId).filter((update) => update.sessionUpdate === "subagent_update").length,
+        2,
+        "an unchanged task sends nothing more",
+      );
+    },
+    { subagents: true },
+  );
+});
+
+test("without ACP subagent support a T3 subagent is a plain card with its result", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context, editor) => {
+    const sessionId = await newSession(context, fake);
+    runOnDispatch(fake, "run-1", () => {
+      fake.item("run-1", subagentItem("completed", { result: "All good." }));
+      fake.emit({ type: "run.updated", payload: { id: "run-1", status: "completed" } });
+    });
+    await prompt(context, sessionId, "delegate it");
+    assert.equal(fake.subscribedThreads.includes(CHILD), false);
+    const card = editor.updates.find((update) => update.sessionUpdate === "tool_call") as acp.ToolCall | undefined;
+    assert.equal(card?.title, "Check the docs");
+    assert.equal(card?.status, "completed");
+    assert.deepEqual(card?.content, [{ type: "content", content: { type: "text", text: "All good." } }]);
+  });
+});
+
+test("stopping a subagent from the editor stops the T3 task and its running thread", async () => {
+  const fake = new FakeT3();
+  fake.otherThreads.set(CHILD, { runs: [{ id: "child-run", status: "running" }], turnItems: [] });
+  await withAgent(
+    fake,
+    async (context) => {
+      const sessionId = await newSession(context, fake);
+      await startThread(context, fake, sessionId);
+      fake.item("run-phone", subagentItem("running"));
+      await waitFor(() => fake.subscribedThreads.includes(CHILD));
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      await context.notify(acp.methods.agent.session.cancel, { sessionId: CHILD });
+      await waitFor(() => fake.stoppedSubagents.length === 1 && fake.interrupted.length === 1);
+      assert.deepEqual(fake.stoppedSubagents, [{ threadId: THREAD, runId: "run-phone", subagentId: "node:task-1" }]);
+      assert.deepEqual(fake.interrupted, [{ threadId: CHILD, runId: "child-run" }]);
+      await assert.rejects(prompt(context, CHILD, "hello"), /subagent/);
+    },
+    { subagents: true },
+  );
+});
+
+test("an approval inside a subagent is asked on the subagent's session and answered in its thread", async () => {
+  const fake = new FakeT3();
+  fake.otherThreads.set(CHILD, { runs: [{ id: "child-run", status: "running" }], turnItems: [] });
+  await withAgent(
+    fake,
+    async (context, editor) => {
+      const sessionId = await newSession(context, fake);
+      await startThread(context, fake, sessionId);
+      fake.item("run-phone", subagentItem("running"));
+      await waitFor(() => fake.subscriptions.some((subscription) => subscription.threadId === CHILD));
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      fake.emitTo(CHILD, {
+        type: "turn-item.updated",
+        runId: "child-run",
+        payload: { id: "approval-c", type: "approval_request", runId: "child-run", status: "pending", requestId: "req-c", requestKind: "command", prompt: "Allow ls?" },
+      });
+      await waitFor(() => fake.responses.length === 1);
+      assert.equal(editor.permissionRequests[0]?.sessionId, CHILD);
+      assert.deepEqual(fake.responseThreads, [CHILD]);
+    },
+    { subagents: true },
+  );
+});
+
+test("loading a thread replays its finished subagents' threads before returning, then stops watching them", async () => {
+  const fake = new FakeT3();
+  fake.shellThreads = [shellThread("t-1")];
+  fake.runs = [{ id: "run-a", status: "completed" }];
+  fake.turnItems = [
+    { id: "u-1", type: "user_message", runId: "run-a", ordinal: 1, status: "completed", text: "Delegate it" },
+    { ...subagentItem("completed", { result: "All good." }), runId: "run-a", ordinal: 2 },
+    { id: "a-1", type: "assistant_message", runId: "run-a", ordinal: 3, status: "completed", text: "It said all good." },
+  ];
+  fake.otherThreads.set(CHILD, {
+    runs: [{ id: "child-run", status: "completed" }],
+    turnItems: [
+      { id: "child-u", type: "user_message", runId: "child-run", ordinal: 1, status: "completed", text: "Read the docs and report back." },
+      { id: "child-a", type: "assistant_message", runId: "child-run", ordinal: 2, status: "completed", text: "All good." },
+    ],
+  });
+  await withAgent(
+    fake,
+    async (context, editor) => {
+      await context.request(acp.methods.agent.session.load, { sessionId: "t-1", cwd: fake.workspace, mcpServers: [] });
+      const childText = updatesFor(editor, CHILD).filter((update) => update.sessionUpdate === "agent_message_chunk");
+      assert.equal(childText.length, 1, "the child's history arrives before the load returns");
+      const announce = updatesFor(editor, "t-1").find((update) => update.sessionUpdate === "subagent_update") as acp.SubagentUpdate | undefined;
+      assert.deepEqual(announce?.state, { state: "idle", stopReason: "end_turn" });
+      assert.equal(announce?.capabilities, null);
+      assert.equal(fake.watching(CHILD).interrupted, true, "a finished child is not watched");
+      // The editor takes state sent during a load as history, so it is sent again afterwards.
+      await waitFor(() => updatesFor(editor, "t-1").filter((update) => update.sessionUpdate === "subagent_update").length === 2);
+      const resent = updatesFor(editor, "t-1").filter((update) => update.sessionUpdate === "subagent_update").at(-1) as acp.SubagentUpdate;
+      assert.deepEqual(resent.state, { state: "idle", stopReason: "end_turn" });
+
+      // The task runs again: the child is watched again.
+      fake.emit({ type: "turn-item.updated", runId: "run-a", payload: { ...subagentItem("running"), runId: "run-a" } });
+      await waitFor(() => fake.subscriptions.filter((subscription) => subscription.threadId === CHILD).length === 2);
+      assert.equal(fake.watching(CHILD).interrupted, false);
+    },
+    { subagents: true },
+  );
+});
+
+test("closing a session ends its subagent sessions", async () => {
+  const fake = new FakeT3();
+  fake.otherThreads.set(CHILD, { runs: [{ id: "child-run", status: "running" }], turnItems: [] });
+  await withAgent(
+    fake,
+    async (context) => {
+      const sessionId = await newSession(context, fake);
+      await startThread(context, fake, sessionId);
+      fake.item("run-phone", subagentItem("running"));
+      await waitFor(() => fake.subscriptions.some((subscription) => subscription.threadId === CHILD));
+      await context.request(acp.methods.agent.session.close, { sessionId });
+      assert.equal(fake.watching(CHILD).interrupted, true);
+      await assert.rejects(prompt(context, CHILD, "hello"), /Unknown session/);
+    },
+    { subagents: true },
+  );
+});
+
+test("other items that name a child thread are not taken for subagents", async () => {
+  const fake = new FakeT3();
+  fake.otherThreads.set(CHILD, { runs: [], turnItems: [] });
+  await withAgent(
+    fake,
+    async (context, editor) => {
+      const sessionId = await newSession(context, fake);
+      runOnDispatch(fake, "run-1", () => {
+        fake.item("run-1", { ...subagentItem("running"), id: "fork-1", type: "fork" });
+        fake.item("run-1", { ...subagentItem("running"), id: "handoff-1", type: "handoff" });
+        fake.emit({ type: "run.updated", payload: { id: "run-1", status: "completed" } });
+      });
+      await prompt(context, sessionId, "go");
+      assert.equal(fake.subscribedThreads.includes(CHILD), false);
+      assert.equal(editor.updates.some((update) => update.sessionUpdate === "subagent_update" || update.sessionUpdate === "tool_call"), false);
+    },
+    { subagents: true },
+  );
+});
+
+test("a woken subagent catches up on what its new run did before it was watched again", async () => {
+  const fake = new FakeT3();
+  fake.shellThreads = [shellThread("t-1")];
+  fake.runs = [{ id: "run-a", status: "completed" }];
+  fake.turnItems = [{ ...subagentItem("completed"), runId: "run-a", ordinal: 1 }];
+  fake.otherThreads.set(CHILD, {
+    runs: [{ id: "child-run", status: "completed" }],
+    turnItems: [{ id: "child-a", type: "assistant_message", runId: "child-run", ordinal: 1, status: "completed", text: "First." }],
+  });
+  await withAgent(
+    fake,
+    async (context, editor) => {
+      await context.request(acp.methods.agent.session.load, { sessionId: "t-1", cwd: fake.workspace, mcpServers: [] });
+      assert.equal(fake.watching(CHILD).interrupted, true);
+      fake.otherThreads.set(CHILD, {
+        runs: [{ id: "child-run", status: "completed" }, { id: "child-run-2", status: "running" }],
+        turnItems: [
+          { id: "child-a", type: "assistant_message", runId: "child-run", ordinal: 1, status: "completed", text: "First." },
+          { id: "child-b", type: "assistant_message", runId: "child-run-2", ordinal: 2, status: "running", text: "Second." },
+        ],
+      });
+      fake.emit({ type: "turn-item.updated", runId: "run-a", payload: { ...subagentItem("running"), runId: "run-a" } });
+      await waitFor(() =>
+        updatesFor(editor, CHILD).some((update) => update.sessionUpdate === "agent_message_chunk" && update.content.type === "text" && update.content.text === "Second."),
+      );
+      const texts = updatesFor(editor, CHILD).filter((update) => update.sessionUpdate === "agent_message_chunk");
+      assert.equal(texts.length, 2, "the earlier run is not repeated");
+    },
+    { subagents: true },
+  );
+});
+
+test("a finished subagent keeps watching while its own subagent runs", async () => {
+  const fake = new FakeT3();
+  const GRANDCHILD = "thread:subagent:grandchild-1";
+  fake.shellThreads = [shellThread("t-1")];
+  fake.runs = [{ id: "run-a", status: "completed" }];
+  fake.turnItems = [{ ...subagentItem("completed"), runId: "run-a", ordinal: 1 }];
+  fake.otherThreads.set(CHILD, {
+    runs: [{ id: "child-run", status: "completed" }],
+    turnItems: [{ ...subagentItem("running", { id: "nested-item", subagentId: "node:nested", childThreadId: GRANDCHILD }), runId: "child-run", ordinal: 1 }],
+  });
+  fake.otherThreads.set(GRANDCHILD, { runs: [{ id: "g-run", status: "running" }], turnItems: [] });
+  await withAgent(
+    fake,
+    async (context, editor) => {
+      await context.request(acp.methods.agent.session.load, { sessionId: "t-1", cwd: fake.workspace, mcpServers: [] });
+      assert.equal(fake.watching(CHILD).interrupted, false, "the grandchild's updates arrive on the child's thread");
+      // Closing the grandchild's own view does not stop the child from watching for its updates.
+      await context.request(acp.methods.agent.session.close, { sessionId: GRANDCHILD });
+      fake.emit({ type: "turn-item.updated", runId: "run-a", payload: { ...subagentItem("completed"), runId: "run-a", title: "Docs" } });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.equal(fake.watching(CHILD).interrupted, false);
+      assert.ok(updatesFor(editor, CHILD).some((update) => update.sessionUpdate === "subagent_update" && update.sessionId === GRANDCHILD));
+      fake.emitTo(CHILD, { type: "turn-item.updated", runId: "child-run", payload: { ...subagentItem("completed", { id: "nested-item", subagentId: "node:nested", childThreadId: GRANDCHILD }), runId: "child-run" } });
+      await waitFor(() =>
+        updatesFor(editor, CHILD).some(
+          (update) => update.sessionUpdate === "subagent_update" && update.sessionId === GRANDCHILD && isFinished(update.state),
+        ),
+      );
+    },
+    { subagents: true },
+  );
+});
+
+test("the parent's card still follows a subagent whose own view the editor closed", async () => {
+  const fake = new FakeT3();
+  fake.otherThreads.set(CHILD, { runs: [{ id: "child-run", status: "running" }], turnItems: [] });
+  await withAgent(
+    fake,
+    async (context, editor) => {
+      const sessionId = await newSession(context, fake);
+      await startThread(context, fake, sessionId);
+      fake.item("run-phone", subagentItem("running"));
+      await waitFor(() => fake.subscribedThreads.includes(CHILD));
+      await context.request(acp.methods.agent.session.close, { sessionId: CHILD });
+      fake.item("run-phone", subagentItem("completed"));
+      await waitFor(() =>
+        updatesFor(editor, sessionId).some((update) => update.sessionUpdate === "subagent_update" && isFinished(update.state)),
+      );
+      assert.equal(fake.subscribedThreads.filter((thread) => thread === CHILD).length, 1, "the closed child is not watched again");
+    },
+    { subagents: true },
+  );
+});
+
+test("stopping a subagent uses the event's run when the item does not repeat it", async () => {
+  const fake = new FakeT3();
+  fake.otherThreads.set(CHILD, { runs: [], turnItems: [] });
+  await withAgent(
+    fake,
+    async (context) => {
+      const sessionId = await newSession(context, fake);
+      await startThread(context, fake, sessionId);
+      fake.emit({ type: "turn-item.updated", runId: "run-phone", payload: subagentItem("running") });
+      await waitFor(() => fake.subscribedThreads.includes(CHILD));
+      await context.notify(acp.methods.agent.session.cancel, { sessionId: CHILD });
+      await waitFor(() => fake.stoppedSubagents.length === 1);
+      assert.equal(fake.stoppedSubagents[0]?.runId, "run-phone");
+    },
+    { subagents: true },
+  );
 });

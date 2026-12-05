@@ -6,7 +6,7 @@ Use [T3 Code](https://github.com/pingdotgg/t3code) threads from any editor that 
 
 `t3-acp-adapter` is a small adapter that the editor starts as an ACP agent. It forwards prompts, replies, tool calls and permission prompts between the editor's agent panel and your local T3 server, so the same thread stays live in T3's web and mobile apps.
 
-> **Status:** early. Works for chatting with T3 threads from the editor: streaming replies, thinking, tool calls, file edits as diffs, approval prompts, cancel, @-mentions of files, symbols, selections and other context, model, approval and reasoning menus, and reopening T3 threads from the editor's history. Subagents are not done yet.
+> **Status:** early. Works for chatting with T3 threads from the editor: streaming replies, thinking, tool calls, file edits as diffs, approval prompts, cancel, @-mentions of files, symbols, selections and other context, model, approval and reasoning menus, reopening T3 threads from the editor's history, and subagents.
 
 ## Usage
 
@@ -32,10 +32,11 @@ A new editor session creates a T3 thread in the project whose folder contains th
 
 Each editor session is a T3 thread with the same id. The editor's history lists the project's T3 threads, newest first, including ones started in T3's web or mobile app, and reopening one replays its messages, tool calls and edits; a run still going there keeps streaming. Subagent threads, side chats, archived and deleted threads are left out of the list. Title changes T3 makes show up in the editor. Runs started in T3 itself (from the phone, or a background task finishing) stream into an open session too, and their approval prompts can be answered in either place; whichever answers first wins, and the other prompt goes away.
 
+Subagents and delegated tasks show as ACP subagents in editors that support them (Zed and Lathe): a card in the parent thread that opens the subagent's own T3 thread, streaming live, with its approval prompts and a Stop button for Claude subagents and T3 delegated tasks. Reopening a thread replays its subagents too. A finished subagent's thread stops being watched until it runs again. Editors without subagent support, and tasks running on another machine, get a plain card with the task's result.
+
 ## Not done yet
 
 - Slash commands.
-- T3 delegate threads shown as nested subagents.
 - Rewinding to an earlier message mapped to T3's checkpoint rollback.
 
 ## Why

@@ -35,6 +35,13 @@ export interface T3TurnItem {
   /** Set when the tool never ran, e.g. a declined approval or a permission rule. */
   readonly toolNonExecutionKind?: string | null;
   readonly nativeItemRef?: { readonly driver?: string; readonly nativeId?: string } | null;
+  /** On `subagent` items: the task's node id and the T3 thread it runs in (null when it runs elsewhere). */
+  readonly subagentId?: string;
+  readonly childThreadId?: string | null;
+  readonly origin?: string;
+  readonly driver?: string;
+  readonly progress?: string;
+  readonly result?: string | null;
 }
 
 export interface ToolCallDescriptor {
@@ -76,7 +83,7 @@ export function toolStatus(status: string | undefined): acp.ToolCallStatus {
   }
 }
 
-function firstLine(text: string): string {
+export function firstLine(text: string): string {
   const line = text.split(/\r?\n/, 1)[0]?.trim() ?? "";
   return line.length > 120 ? `${line.slice(0, 117)}…` : line;
 }
@@ -271,6 +278,21 @@ export function describeToolItem(item: T3TurnItem, cwd: string): ToolCallDescrip
         ...(output === undefined ? {} : { content: [textContent(typeof output === "string" ? output : JSON.stringify(output, null, 2))] }),
         rawInput: item.input,
         rawOutput: output,
+      };
+    }
+    case "subagent": {
+      // Only for editors without ACP subagents, or tasks with no thread here (run on another machine).
+      const result = typeof item.result === "string" ? item.result : "";
+      const progress = typeof item.progress === "string" ? item.progress : "";
+      const shown = result.length > 0 ? result : progress !== item.title ? progress : "";
+      return {
+        toolCallId: toolCallIdFor(item),
+        title: item.title ?? (firstLine(item.prompt ?? "") || "Subagent"),
+        kind: "think",
+        status: toolStatus(item.status),
+        ...(shown.length > 0 ? { content: [textContent(shown)] } : {}),
+        rawInput: { prompt: item.prompt },
+        ...(result.length > 0 ? { rawOutput: { result } } : {}),
       };
     }
     case "approval_request": {

@@ -22,6 +22,7 @@ import {
   DeltaTracker,
   approvalOptions,
   describeToolItem,
+  firstLine,
   nativeItemKey,
   planFromArtifact,
   planFromTurnItem,
@@ -58,6 +59,7 @@ export type T3Api = Pick<
   | "interruptRun"
   | "cancelQueuedRun"
   | "stopThread"
+  | "stopSubagent"
   | "respondToRuntimeRequest"
   | "turnItem"
   | "close"
@@ -150,6 +152,29 @@ function createTurnView(messageId: string, mirrored = false): TurnView {
   };
 }
 
+/** What a child session knows about the parent task it shows: a T3 subagent or delegated task. */
+interface SubagentLink {
+  readonly parent: SessionState;
+  readonly subagentId: string;
+  /** The parent run that started the task; `subagent.stop` names it. */
+  runId: string | undefined;
+  readonly origin: string | undefined;
+  readonly driver: string | undefined;
+  /** The parent's outgoing message to this child, drawn by the editor as the subagent card. */
+  readonly outgoingMessageId: string;
+  /** The task's status in T3 (pending, running, waiting, completed, ...). */
+  status: string | undefined;
+  /** The subagent_update fields last sent, to send only changes. */
+  sentTitle: string | undefined;
+  sentState: string | undefined;
+  sentCanCancel: boolean | undefined;
+  /** The child thread's first user message: the task's prompt, shown as the parent's message. */
+  promptMessageId: string | undefined;
+  promptText: string;
+  /** Set once the parent's message names the child's copy of it. */
+  promptLinked: boolean;
+}
+
 interface SessionState {
   /** Also the T3 thread's id, so the editor can reopen the session later by it. */
   readonly sessionId: string;
@@ -213,6 +238,71 @@ interface SessionState {
   retryDelayMs: number;
   retryTimer: NodeJS.Timeout | undefined;
   closed: boolean;
+  /** Set on a child session that shows a T3 subagent's thread under its parent. */
+  subagent: SubagentLink | undefined;
+  /** Child sessions announced on this session, by their T3 thread id (= ACP session id). */
+  readonly children: Map<string, SessionState>;
+  /** A finished child stops watching its thread until its task runs again. */
+  dormant: boolean;
+  dormantTimer: NodeJS.Timeout | undefined;
+  /** Runs the thread had when its child session went dormant; on waking, items of other runs are caught up. */
+  runsAtSleep: Set<string> | undefined;
+  /** Bumped by every watch; a subscription from an older one is dropped. */
+  watchGeneration: number;
+}
+
+function createSessionState(
+  sessionId: string,
+  cwd: string,
+  project: T3Project,
+  client: acp.AgentContext,
+  current: { selection: ModelSelection; runtimeMode: string },
+  providers: T3Provider[],
+): SessionState {
+  return {
+    sessionId,
+    threadId: undefined,
+    title: undefined,
+    history: undefined,
+    muted: false,
+    historyViews: [],
+    approvals: new Map(),
+    ready: Promise.resolve(),
+    creatingThread: undefined,
+    cwd,
+    project,
+    selection: current.selection,
+    runtimeMode: current.runtimeMode,
+    providers,
+    configChosen: false,
+    applied: undefined,
+    configQueue: Promise.resolve(),
+    applyingConfig: false,
+    openedAt: 0,
+    client,
+    active: undefined,
+    mirrors: new Map(),
+    runs: new Map(),
+    ownRunIds: new Set(),
+    ownMessageIds: new Set(),
+    nativeToolCalls: new Map(),
+    nativeToolItemsSeen: new Set(),
+    notifications: Promise.resolve(),
+    stream: undefined,
+    snapshotSeen: false,
+    snapshotWaiters: [],
+    connectionLost: false,
+    lostTimer: undefined,
+    retryDelayMs: 500,
+    retryTimer: undefined,
+    closed: false,
+    subagent: undefined,
+    children: new Map(),
+    dormant: false,
+    dormantTimer: undefined,
+    runsAtSleep: undefined,
+    watchGeneration: 0,
+  };
 }
 
 export interface AgentOptions {
@@ -308,6 +398,35 @@ function threadActivity(thread: T3ThreadShell): string {
 const DEFAULT_RECONNECT_GRACE_MS = 30_000;
 const MAX_RETRY_DELAY_MS = 5_000;
 const MAX_MIRRORED_RUNS = 16;
+/** How long a finished child keeps watching its thread for late items before going quiet. */
+const CHILD_SETTLE_MS = 5_000;
+/** How long a session/load waits for a child thread's history. */
+const CHILD_LOAD_TIMEOUT_MS = 30_000;
+
+function isActiveTaskStatus(status: string | undefined): boolean {
+  return status === "pending" || status === "running" || status === "waiting";
+}
+
+/** A T3 task status as the ACP subagent state the editor's card shows. */
+function subagentState(status: string | undefined): acp.StateUpdate | null {
+  switch (status) {
+    case "pending":
+    case "running":
+    case "waiting":
+      return { state: "running" };
+    case "completed":
+      return { state: "idle", stopReason: "end_turn" };
+    case "cancelled":
+    case "interrupted":
+      return { state: "idle", stopReason: "cancelled" };
+    case "failed":
+      return { state: "idle", stopReason: "error" };
+    case "idle":
+      return { state: "idle" };
+    default:
+      return null;
+  }
+}
 
 export class T3AcpAgent {
   private readonly client: T3Api;
@@ -315,6 +434,8 @@ export class T3AcpAgent {
   private readonly reconnectGraceMs: number;
   private readonly ignoreReplayedChoicesMs: number;
   private closed = false;
+  /** Whether the editor shows ACP subagents; otherwise T3 subagents are plain tool cards. */
+  private acceptsSubagents = false;
   private runningFetches = 0;
   private listShell: { shell: T3Shell; at: number } | undefined;
   private readonly fetchQueue: Array<() => void> = [];
@@ -344,6 +465,7 @@ export class T3AcpAgent {
   }
 
   private initialize(params: acp.InitializeRequest): acp.InitializeResponse {
+    this.acceptsSubagents = params.clientCapabilities?.subagents != null;
     return {
       protocolVersion: 1,
       agentCapabilities: {
@@ -408,44 +530,10 @@ export class T3AcpAgent {
       thread === undefined
         ? defaults
         : { selection: threadSelection ?? defaults.selection, runtimeMode: threadMode ?? defaults.runtimeMode };
-    const session: SessionState = {
-      sessionId,
-      threadId: thread?.id,
-      title: thread?.title,
-      history: undefined,
-      muted: false,
-      historyViews: [],
-      approvals: new Map(),
-      ready: Promise.resolve(),
-      creatingThread: undefined,
-      cwd,
-      project,
-      selection: current.selection,
-      runtimeMode: current.runtimeMode,
-      providers,
-      configChosen: false,
-      applied: thread === undefined ? undefined : { selection: current.selection, runtimeMode: current.runtimeMode },
-      configQueue: Promise.resolve(),
-      applyingConfig: false,
-      openedAt: 0,
-      client,
-      active: undefined,
-      mirrors: new Map(),
-      runs: new Map(),
-      ownRunIds: new Set(),
-      ownMessageIds: new Set(),
-      nativeToolCalls: new Map(),
-      nativeToolItemsSeen: new Set(),
-      notifications: Promise.resolve(),
-      stream: undefined,
-      snapshotSeen: false,
-      snapshotWaiters: [],
-      connectionLost: false,
-      lostTimer: undefined,
-      retryDelayMs: 500,
-      retryTimer: undefined,
-      closed: false,
-    };
+    const session = createSessionState(sessionId, cwd, project, client, current, providers);
+    session.threadId = thread?.id;
+    session.title = thread?.title;
+    session.applied = thread === undefined ? undefined : { selection: current.selection, runtimeMode: current.runtimeMode };
     // The editor may have gone away meanwhile.
     if (this.closed) throw new acp.RequestError(-32603, "The adapter is shutting down.");
     // An overlapping load of the same session may have opened it meanwhile; the newest one wins.
@@ -502,7 +590,12 @@ export class T3AcpAgent {
       markReady = resolve;
     });
     try {
-      return await this.loadHistory(session, thread, history);
+      const response = await this.loadHistory(session, thread, history);
+      // Editors take a subagent's state during a load as history; send what is current after the response.
+      if (history === "replay" && session.children.size > 0) {
+        setTimeout(() => this.resendChildStates(session), 0);
+      }
+      return response;
     } finally {
       markReady();
     }
@@ -523,8 +616,29 @@ export class T3AcpAgent {
       while (view.fetches.size > 0) await Promise.allSettled([...view.fetches]);
     }
     await session.notifications;
+    await this.childrenLoaded(session, performance.now() + CHILD_LOAD_TIMEOUT_MS);
+    // Children's prompts add links to this session's messages while loading.
+    await session.notifications;
     if (session.closed) throw new acp.RequestError(-32603, "The session was closed or reopened while loading.");
     return { configOptions: this.configOptions(session) };
+  }
+
+  /** Waits until the subagents a reopened thread announced have sent their own history, nested ones too. */
+  private async childrenLoaded(session: SessionState, deadline: number): Promise<void> {
+    for (const child of [...session.children.values()]) {
+      if (child.closed) continue;
+      const left = deadline - performance.now();
+      if (left <= 0 || !(await this.waitForSnapshot(child, left))) {
+        warn(`subagent thread ${child.threadId} did not send its history in time`);
+        continue;
+      }
+      for (const view of child.historyViews.splice(0)) {
+        while (view.fetches.size > 0) await Promise.allSettled([...view.fetches]);
+      }
+      await child.notifications;
+      await this.childrenLoaded(child, deadline);
+      await child.notifications;
+    }
   }
 
   /** Later pages of one listing reuse its first page's snapshot instead of fetching T3's whole list again. */
@@ -598,6 +712,10 @@ export class T3AcpAgent {
     const active = session.active;
     if (active !== undefined) this.failIfOpen(session, active, reason);
     for (const waiter of session.snapshotWaiters.splice(0)) waiter();
+    if (session.dormantTimer !== undefined) clearTimeout(session.dormantTimer);
+    session.dormantTimer = undefined;
+    // The editor leaves a parent's children to the agent, which ends them with their parent.
+    for (const child of session.children.values()) this.closeSessionState(child, reason);
   }
 
   /** The project's default model and approval mode, the way T3 picks them for a new thread. */
@@ -620,6 +738,7 @@ export class T3AcpAgent {
   private setConfigOption(params: acp.SetSessionConfigOptionRequest): Promise<acp.SetSessionConfigOptionResponse> {
     const session = this.sessions.get(params.sessionId);
     if (session === undefined) return Promise.reject(new acp.RequestError(-32602, `Unknown session ${params.sessionId}.`));
+    if (session.subagent !== undefined) return Promise.reject(new acp.RequestError(-32602, "A T3 subagent's settings come from its parent."));
     const result = session.configQueue.then(() => this.applyConfigOption(session, params));
     session.configQueue = result.catch(() => undefined);
     return result;
@@ -809,27 +928,34 @@ export class T3AcpAgent {
 
   /** Keeps one thread subscription open for the session's lifetime, resubscribing after a lost connection. */
   private async watch(session: SessionState): Promise<void> {
-    if (session.closed || session.threadId === undefined) return;
+    if (session.closed || session.dormant || session.threadId === undefined) return;
+    // A newer watch replaces a pending retry and any subscription still being opened.
+    const generation = ++session.watchGeneration;
+    if (session.retryTimer !== undefined) clearTimeout(session.retryTimer);
+    session.retryTimer = undefined;
     try {
-      const stream = await this.client.subscribeThread(session.threadId, (values) => this.handleValues(session, values));
-      if (session.closed) {
+      const stream = await this.client.subscribeThread(session.threadId, (values) => {
+        if (generation === session.watchGeneration) this.handleValues(session, values);
+      });
+      if (session.closed || session.dormant || generation !== session.watchGeneration) {
         stream.interrupt();
         return;
       }
+      session.stream?.interrupt();
       session.stream = stream;
       void stream.done.then(
         () => this.watchEnded(session, stream, undefined),
         (error: unknown) => this.watchEnded(session, stream, error),
       );
     } catch (error) {
-      this.watchEnded(session, undefined, error);
+      if (generation === session.watchGeneration) this.watchEnded(session, undefined, error);
     }
   }
 
   private watchEnded(session: SessionState, stream: RpcStream | undefined, error: unknown): void {
     if (stream !== undefined && session.stream !== stream) return;
     session.stream = undefined;
-    if (session.closed) return;
+    if (session.closed || session.dormant) return;
     debug(`thread subscription ended${error === undefined ? "" : `: ${describeError(error)}`}`);
     if (!session.connectionLost) {
       session.connectionLost = true;
@@ -881,6 +1007,9 @@ export class T3AcpAgent {
     const session = this.sessions.get(params.sessionId);
     if (session === undefined) {
       throw new acp.RequestError(-32602, `Unknown session ${params.sessionId}.`);
+    }
+    if (session.subagent !== undefined) {
+      throw new acp.RequestError(-32602, "This is a T3 subagent; its parent agent gives it work. Message it in T3 instead.");
     }
     if (session.active !== undefined) {
       throw new acp.RequestError(-32603, "A T3 run is already active in this session.");
@@ -1044,7 +1173,8 @@ export class T3AcpAgent {
     if (session.history === "absorb") session.muted = true;
     // After a reconnect, changes made in T3 while cut off arrive only in the snapshot.
     this.syncThreadSettings(session, projection.thread);
-    if (session.history === undefined) this.trackTitle(session, projection.thread);
+    // A subagent's editor thread starts untitled, so its title goes out with its history too.
+    if (session.history === undefined || session.subagent !== undefined) this.trackTitle(session, projection.thread);
     else if (isObject(projection.thread) && typeof projection.thread.title === "string") session.title = projection.thread.title;
     const runs = Array.isArray(projection.runs) ? projection.runs : [];
     session.runs.clear();
@@ -1071,6 +1201,15 @@ export class T3AcpAgent {
       session.history = undefined;
       this.takeHistory(session, projection, history);
     }
+    const runsAtSleep = session.runsAtSleep;
+    if (runsAtSleep !== undefined && Array.isArray(projection.turnItems)) {
+      // A woken child: what runs that started while it was not watched produced before this snapshot.
+      session.runsAtSleep = undefined;
+      const missed = projection.turnItems
+        .filter((item): item is Record<string, unknown> => isObject(item) && typeof item.runId === "string" && !runsAtSleep.has(item.runId))
+        .sort((left, right) => (typeof left.ordinal === "number" ? left.ordinal : 0) - (typeof right.ordinal === "number" ? right.ordinal : 0));
+      for (const item of missed) this.mirrorEvent(session, { type: "turn-item.updated", runId: item.runId, payload: item });
+    }
     if (history === "absorb") session.muted = false;
     const active = session.active;
     if (active !== undefined && active.outcome === undefined) {
@@ -1091,6 +1230,7 @@ export class T3AcpAgent {
     }
     session.snapshotSeen = true;
     for (const waiter of session.snapshotWaiters.splice(0)) waiter();
+    if (session.subagent !== undefined) this.settleChildWatch(session, 0);
   }
 
   /**
@@ -1146,6 +1286,7 @@ export class T3AcpAgent {
     if (isObject(payload) && typeof payload.id === "string" && typeof payload.status === "string") {
       session.runs.set(payload.id, payload.status);
       if (terminalOutcome(payload.status) !== undefined) this.settleRunApprovals(session, payload.id);
+      if (session.subagent !== undefined) this.settleChildWatch(session, CHILD_SETTLE_MS);
     }
   }
 
@@ -1273,6 +1414,11 @@ export class T3AcpAgent {
   private mirrorUserMessage(session: SessionState, mirror: TurnView, item: T3TurnItem & { messageId?: unknown }): void {
     if (typeof item.messageId === "string" && session.ownMessageIds.has(item.messageId)) return;
     if (typeof item.text !== "string") return;
+    const link = session.subagent;
+    if (link !== undefined && typeof item.id === "string" && (link.promptMessageId === undefined || link.promptMessageId === item.id)) {
+      this.mirrorTaskPrompt(session, link, item.id, item.text);
+      return;
+    }
     const key = `user:${item.id ?? "message"}`;
     let tracker = mirror.deltas.get(key);
     if (tracker === undefined) {
@@ -1458,6 +1604,9 @@ export class T3AcpAgent {
         this.handleApproval(session, view, item);
         return;
       }
+      case "subagent":
+        this.handleSubagentItem(session, view, item);
+        return;
       case "todo_list": {
         if (this.waitingPrompt(session, view) !== undefined) return;
         const plan = planFromTurnItem(item);
@@ -1474,7 +1623,6 @@ export class T3AcpAgent {
       case "handoff":
       case "fork":
       case "thread_created":
-      case "subagent":
       case "user_input_request":
       case "proposed_plan":
       case "secret_request":
@@ -1654,6 +1802,226 @@ export class T3AcpAgent {
     }
   }
 
+  /**
+   * A T3 subagent or delegated task. With a thread here and an editor that shows ACP subagents, its
+   * thread becomes a child session under this one; otherwise it is a plain card.
+   */
+  private handleSubagentItem(session: SessionState, view: TurnView, item: T3TurnItem): void {
+    const childThreadId = typeof item.childThreadId === "string" && item.childThreadId.length > 0 ? item.childThreadId : undefined;
+    const subagentId = typeof item.subagentId === "string" ? item.subagentId : undefined;
+    if (!this.acceptsSubagents || childThreadId === undefined || subagentId === undefined) {
+      this.sendTool(session, view, item);
+      return;
+    }
+    // A resumed session shows nothing of its history; a task still going is announced at its next update.
+    if (session.muted || session.closed) return;
+    const runId = typeof item.runId === "string" ? item.runId : view.runId;
+    let child = session.children.get(childThreadId);
+    if (child === undefined) {
+      child = this.openChild(session, view, item, childThreadId, subagentId, runId);
+      if (child === undefined) return;
+    }
+    const link = child.subagent;
+    if (link === undefined) return;
+    link.runId = runId ?? link.runId;
+    if (typeof item.status === "string") link.status = item.status;
+    // The parent's card follows the task even after the editor closed the child's own view.
+    this.announceChild(session, child, link, item);
+    // A closed view is no longer watched; its parent still is (below).
+    if (!child.closed && isActiveTaskStatus(link.status)) {
+      if (child.dormantTimer !== undefined) clearTimeout(child.dormantTimer);
+      child.dormantTimer = undefined;
+      if (child.dormant) {
+        child.dormant = false;
+        // Not settled again until the new subscription's snapshot has caught up.
+        child.snapshotSeen = false;
+        debug(`subagent thread ${childThreadId} is running again`);
+        void this.watch(child);
+      }
+    } else if (!child.closed) {
+      this.settleChildWatch(child, CHILD_SETTLE_MS);
+    }
+    // A child waits for its own subagents before going quiet.
+    if (session.subagent !== undefined) this.settleChildWatch(session, CHILD_SETTLE_MS);
+  }
+
+  private openChild(parent: SessionState, view: TurnView, item: T3TurnItem, childThreadId: string, subagentId: string, runId: string | undefined): SessionState | undefined {
+    const existing = this.sessions.get(childThreadId);
+    // The editor routes one session per id; a thread it already shows on its own stays there.
+    if (existing !== undefined && existing.subagent?.parent !== parent) {
+      if (existing.subagent === undefined) {
+        debug(`subagent thread ${childThreadId} is already open as its own session`);
+        this.sendTool(parent, view, item);
+        return undefined;
+      }
+      existing.subagent.parent.children.delete(childThreadId);
+      this.closeSessionState(existing, "The subagent moved to another session.");
+    }
+    const child = createSessionState(childThreadId, parent.cwd, parent.project, parent.client, { selection: parent.selection, runtimeMode: parent.runtimeMode }, parent.providers);
+    child.threadId = childThreadId;
+    child.history = "replay";
+    child.subagent = {
+      parent,
+      subagentId,
+      runId,
+      origin: typeof item.origin === "string" ? item.origin : undefined,
+      driver: typeof item.driver === "string" ? item.driver : undefined,
+      outgoingMessageId: `task:${subagentId}`,
+      status: undefined,
+      sentTitle: undefined,
+      sentState: undefined,
+      sentCanCancel: undefined,
+      promptMessageId: undefined,
+      promptText: "",
+      promptLinked: false,
+    };
+    parent.children.set(childThreadId, child);
+    this.sessions.set(childThreadId, child);
+    info(`session ${parent.sessionId} shows subagent thread ${childThreadId}`);
+    return child;
+  }
+
+  /** Tells the editor about the child (first call) or what changed about it, on the parent's stream. */
+  private announceChild(parent: SessionState, child: SessionState, link: SubagentLink, item: T3TurnItem): void {
+    const first = link.sentState === undefined && link.sentTitle === undefined && link.sentCanCancel === undefined;
+    const title = item.title ?? (firstLine(item.prompt ?? "") || undefined);
+    const state = subagentState(link.status);
+    const stateKey = JSON.stringify(state);
+    const canCancel = isActiveTaskStatus(link.status) && this.canStopTask(link);
+    const update: acp.SubagentUpdate = { sessionId: child.sessionId };
+    let changed = first;
+    if (title !== undefined && title !== link.sentTitle) {
+      update.title = title;
+      link.sentTitle = title;
+      changed = true;
+    }
+    if (stateKey !== link.sentState) {
+      update.state = state;
+      link.sentState = stateKey;
+      changed = true;
+    }
+    if (canCancel !== link.sentCanCancel) {
+      update.capabilities = canCancel ? { cancel: {} } : null;
+      link.sentCanCancel = canCancel;
+      changed = true;
+    }
+    if (changed) this.notifyUpdate(parent, { sessionUpdate: "subagent_update", ...update });
+    if (!first) return;
+    // The editor draws the parent's message to the child as the subagent's card.
+    this.notifyUpdate(parent, {
+      sessionUpdate: "session_message",
+      messageId: link.outgoingMessageId,
+      senderSessionId: parent.sessionId,
+      recipientSessionId: child.sessionId,
+      content: [{ type: "text", text: typeof item.prompt === "string" ? item.prompt : "" }],
+    });
+    // Its own updates go out after the announcement.
+    child.notifications = parent.notifications;
+    void this.watch(child);
+  }
+
+  private resendChildStates(parent: SessionState): void {
+    if (parent.closed) return;
+    for (const child of parent.children.values()) {
+      const link = child.subagent;
+      if (link === undefined || child.closed || link.sentState === undefined) continue;
+      this.notifyUpdate(parent, {
+        sessionUpdate: "subagent_update",
+        sessionId: child.sessionId,
+        state: subagentState(link.status),
+        capabilities: link.sentCanCancel === true ? { cancel: {} } : null,
+      });
+      this.resendChildStates(child);
+    }
+  }
+
+  /** The child's first user message is the task's prompt: shown as the parent's message to it. */
+  private mirrorTaskPrompt(child: SessionState, link: SubagentLink, messageId: string, text: string): void {
+    link.promptMessageId = messageId;
+    if (text === link.promptText) return;
+    link.promptText = text;
+    this.notifyUpdate(child, {
+      sessionUpdate: "session_message",
+      messageId,
+      senderSessionId: link.parent.sessionId,
+      recipientSessionId: child.sessionId,
+      senderMessageId: link.outgoingMessageId,
+      content: [{ type: "text", text }],
+    });
+    if (link.promptLinked) return;
+    link.promptLinked = true;
+    this.notifyUpdate(link.parent, { sessionUpdate: "session_message", messageId: link.outgoingMessageId, recipientMessageId: messageId });
+  }
+
+  /** Native Claude subagents and T3's own delegated tasks can be stopped; other providers' cannot. */
+  private canStopTask(link: SubagentLink): boolean {
+    return link.origin === "app_owned" || (link.origin === "provider_native" && link.driver === "claudeAgent");
+  }
+
+  /** Stop from the editor's subagent card: T3 ends the task, and a delegated task's own run is interrupted. */
+  private stopTask(child: SessionState, link: SubagentLink): void {
+    const parentThreadId = link.parent.threadId;
+    if (parentThreadId === undefined || link.runId === undefined || !isActiveTaskStatus(link.status)) return;
+    info(`stopping subagent ${link.subagentId}`);
+    void this.client.stopSubagent(parentThreadId, link.runId, link.subagentId).catch((error: unknown) => {
+      warn(`could not stop the T3 subagent: ${describeError(error)}`);
+    });
+    const childThreadId = child.threadId;
+    if (childThreadId === undefined) return;
+    for (const [runId, status] of child.runs) {
+      if (!isActiveRunStatus(status)) continue;
+      const stop = status === "queued" ? this.client.cancelQueuedRun(childThreadId, runId) : this.client.interruptRun(childThreadId, runId);
+      void stop.catch((error: unknown) => {
+        warn(`could not stop the subagent's T3 run: ${describeError(error)}`);
+      });
+    }
+  }
+
+  /** Its task or a run in its thread is going, or one of its own subagents is still running (their updates arrive on its thread). */
+  private childBusy(child: SessionState): boolean {
+    if (isActiveTaskStatus(child.subagent?.status)) return true;
+    if ([...child.runs.values()].some((status) => isActiveRunStatus(status))) return true;
+    // Even with its own view closed, a running subagent's card here still needs its updates.
+    return [...child.children.values()].some((grandchild) => isActiveTaskStatus(grandchild.subagent?.status));
+  }
+
+  /** A child whose task ended and whose thread has no run going stops watching after `delayMs`. */
+  private settleChildWatch(child: SessionState, delayMs: number): void {
+    const link = child.subagent;
+    if (link === undefined || child.closed || child.dormant || !child.snapshotSeen) return;
+    if (this.childBusy(child)) return;
+    if (child.dormantTimer !== undefined) clearTimeout(child.dormantTimer);
+    const sleep = () => {
+      child.dormantTimer = undefined;
+      if (child.closed || child.dormant || this.childBusy(child)) return;
+      // An open prompt in the editor keeps it watched until it is settled; check again later.
+      if ([...child.approvals.values()].some((approval) => approval.withdraw !== undefined)) {
+        const retry = setTimeout(sleep, CHILD_SETTLE_MS);
+        retry.unref();
+        child.dormantTimer = retry;
+        return;
+      }
+      child.dormant = true;
+      child.runsAtSleep = new Set(child.runs.keys());
+      // Drops a subscription still being opened and a pending reconnect too.
+      child.watchGeneration += 1;
+      if (child.retryTimer !== undefined) clearTimeout(child.retryTimer);
+      child.retryTimer = undefined;
+      const stream = child.stream;
+      child.stream = undefined;
+      stream?.interrupt();
+      for (const grandchild of child.children.values()) this.settleChildWatch(grandchild, 0);
+      debug(`subagent thread ${child.threadId} finished; no longer watching it`);
+    };
+    if (delayMs === 0) {
+      sleep();
+      return;
+    }
+    const timer = setTimeout(sleep, delayMs);
+    timer.unref();
+    child.dormantTimer = timer;
+  }
+
   /** Updates go out in order per session, including ones sent between prompts. */
   private notifyUpdate(session: SessionState, update: acp.SessionUpdate): void {
     if (session.muted || session.closed) return;
@@ -1693,6 +2061,10 @@ export class T3AcpAgent {
 
   private cancel(params: acp.CancelNotification): void {
     const session = this.sessions.get(params.sessionId);
+    if (session?.subagent !== undefined) {
+      this.stopTask(session, session.subagent);
+      return;
+    }
     const active = session?.active;
     if (session === undefined || active === undefined) return;
     active.cancelRequested = true;

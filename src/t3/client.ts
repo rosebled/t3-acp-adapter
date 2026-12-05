@@ -222,6 +222,11 @@ export class T3Client {
     await this.dispatch({ type: "queued-run.cancel", commandId: randomUUID(), threadId, runId });
   }
 
+  /** Stops a subagent task of `runId` in parent thread `threadId`. */
+  async stopSubagent(threadId: string, runId: string, subagentId: string): Promise<void> {
+    await this.dispatch({ type: "subagent.stop", commandId: randomUUID(), threadId, runId, subagentId });
+  }
+
   async stopThread(threadId: string, reason = "Cancelled from the editor"): Promise<void> {
     await this.dispatch({
       type: "thread.stop",
