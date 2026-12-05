@@ -66,12 +66,16 @@ export type T3Api = Pick<
 interface ApprovalState {
   requested: boolean;
   resolved: boolean;
+  /** Withdraws the editor's prompt once the approval is settled some other way. */
+  withdraw: AbortController | undefined;
+  /** The run waiting on it; its end settles the approval. */
+  runId: string | undefined;
 }
 
 /** What is being shown for one T3 run: the editor's own prompt, or a run mirrored from T3. */
 interface TurnView {
   readonly messageId: string;
-  /** A run T3 started on its own (another device, a background task finishing); no permission prompts. */
+  /** A run T3 started on its own (another device, a background task finishing); no editor turn owns it. */
   readonly mirrored: boolean;
   runId: string | undefined;
   runStatus: string | undefined;
@@ -86,7 +90,6 @@ interface TurnView {
   /** Cards whose current content is an approval's prompt, which the gated tool's item should replace. */
   readonly approvalCards: Set<string>;
   readonly deltas: Map<string, DeltaTracker>;
-  readonly approvals: Map<string, ApprovalState>;
   seenAssistantText: boolean;
   lastAssistantMessage: { messageId: string; text: string } | undefined;
   /** Shown while the prompt waits behind another run in T3's queue. */
@@ -135,7 +138,6 @@ function createTurnView(messageId: string, mirrored = false): TurnView {
     toolStates: new Map(),
     approvalCards: new Set(),
     deltas: new Map(),
-    approvals: new Map(),
     seenAssistantText: false,
     lastAssistantMessage: undefined,
     queuedCard: undefined,
@@ -162,6 +164,11 @@ interface SessionState {
   history: "replay" | "absorb" | undefined;
   /** While history is absorbed, nothing reaches the editor. */
   muted: boolean;
+  /**
+   * Approvals by T3 request id, for the whole session: their resolution events can arrive before the
+   * run's first item, or while another run's view is active.
+   */
+  readonly approvals: Map<string, ApprovalState>;
   /** Views made while replaying history, whose full-item fetches the load waits for. */
   readonly historyViews: TurnView[];
   /** Settles once a reopened session's history is in; prompts wait for it. */
@@ -408,6 +415,7 @@ export class T3AcpAgent {
       history: undefined,
       muted: false,
       historyViews: [],
+      approvals: new Map(),
       ready: Promise.resolve(),
       creatingThread: undefined,
       cwd,
@@ -583,6 +591,7 @@ export class T3AcpAgent {
     session.closed = true;
     session.stream?.interrupt();
     session.stream = undefined;
+    this.withdrawApprovals(session);
     if (session.lostTimer !== undefined) clearTimeout(session.lostTimer);
     if (session.retryTimer !== undefined) clearTimeout(session.retryTimer);
     // A prompt still waiting ends now rather than never.
@@ -947,6 +956,8 @@ export class T3AcpAgent {
       title: "Waiting for the current T3 run to finish",
       kind: "other",
       status: "pending",
+      // Shown under the editor's "Raw Input" label, which is otherwise empty.
+      rawInput: { waitingFor: [...active.waitedRunIds], reason: "T3 runs one prompt at a time in a thread; this one is queued." },
     });
   }
 
@@ -998,6 +1009,7 @@ export class T3AcpAgent {
         continue;
       }
       if (value.kind === "event" && isObject(value.event)) {
+        if (value.event.type === "runtime-request.updated") this.trackApprovalResolution(session, value.event.payload);
         this.trackRun(session, value.event);
         this.trackThreadSettings(session, value.event);
         const active = session.active;
@@ -1037,7 +1049,22 @@ export class T3AcpAgent {
     const runs = Array.isArray(projection.runs) ? projection.runs : [];
     session.runs.clear();
     for (const run of runs) {
-      if (isObject(run) && typeof run.id === "string" && typeof run.status === "string") session.runs.set(run.id, run.status);
+      if (isObject(run) && typeof run.id === "string" && typeof run.status === "string") {
+        session.runs.set(run.id, run.status);
+        // After a reconnect, runs that ended while cut off no longer wait on their prompts.
+        if (terminalOutcome(run.status) !== undefined) this.settleRunApprovals(session, run.id);
+      }
+    }
+    if (Array.isArray(projection.runtimeRequests)) {
+      for (const request of projection.runtimeRequests) this.trackApprovalResolution(session, request);
+    }
+    // Approvals answered while cut off, in runs still going.
+    if (Array.isArray(projection.turnItems)) {
+      for (const item of projection.turnItems) {
+        if (!isObject(item) || item.type !== "approval_request" || typeof item.requestId !== "string") continue;
+        const open = item.status === undefined || item.status === "pending" || item.status === "waiting" || item.status === "running";
+        if (!open && session.approvals.has(item.requestId)) this.settleApproval(session, item.requestId);
+      }
     }
     const history = session.history;
     if (history !== undefined) {
@@ -1118,6 +1145,7 @@ export class T3AcpAgent {
     const payload = event.payload;
     if (isObject(payload) && typeof payload.id === "string" && typeof payload.status === "string") {
       session.runs.set(payload.id, payload.status);
+      if (terminalOutcome(payload.status) !== undefined) this.settleRunApprovals(session, payload.id);
     }
   }
 
@@ -1163,10 +1191,9 @@ export class T3AcpAgent {
         this.handleRunEvent(session, active, type, payload);
         return;
       }
-      case "runtime-request.updated": {
-        this.trackApprovalResolution(active, payload);
+      case "runtime-request.updated":
+        // Settled for the whole session in handleValues.
         return;
-      }
       case "thread.created":
       case "thread.updated":
         return;
@@ -1175,12 +1202,38 @@ export class T3AcpAgent {
     }
   }
 
-  private trackApprovalResolution(view: TurnView, payload: unknown): void {
+  private trackApprovalResolution(session: SessionState, payload: unknown): void {
     if (!isObject(payload) || typeof payload.id !== "string") return;
-    if (payload.status === "pending") return;
-    const approval = view.approvals.get(payload.id);
-    if (approval !== undefined) approval.resolved = true;
-    else view.approvals.set(payload.id, { requested: false, resolved: true });
+    // T3's request statuses: pending, then resolved, expired or cancelled.
+    if (typeof payload.status !== "string" || payload.status === "pending") return;
+    this.settleApproval(session, payload.id);
+  }
+
+  /** The approval was answered (here, in T3 or by T3 itself); a prompt still showing goes away. */
+  private settleApproval(session: SessionState, requestId: string): void {
+    const approval = session.approvals.get(requestId);
+    if (approval === undefined) {
+      session.approvals.set(requestId, { requested: false, resolved: true, withdraw: undefined, runId: undefined });
+      return;
+    }
+    approval.resolved = true;
+    approval.withdraw?.abort();
+    approval.withdraw = undefined;
+  }
+
+  /** A run that ended no longer waits on anything. */
+  private settleRunApprovals(session: SessionState, runId: string): void {
+    for (const [requestId, approval] of session.approvals) {
+      if (approval.runId === runId && !approval.resolved) this.settleApproval(session, requestId);
+    }
+  }
+
+  /** Prompts still showing for a session that is going away. */
+  private withdrawApprovals(session: SessionState): void {
+    for (const approval of session.approvals.values()) {
+      approval.withdraw?.abort();
+      approval.withdraw = undefined;
+    }
   }
 
   /** A run already being mirrored keeps streaming after an editor prompt queues behind it. */
@@ -1194,10 +1247,6 @@ export class T3AcpAgent {
   /** Runs T3 starts while the editor is idle: another device, or a background task finishing. */
   private mirrorEvent(session: SessionState, event: Record<string, unknown>): void {
     const type = typeof event.type === "string" ? event.type : "";
-    if (type === "runtime-request.updated") {
-      for (const mirror of session.mirrors.values()) this.trackApprovalResolution(mirror, event.payload);
-      return;
-    }
     if (type !== "turn-item.updated" && type !== "plan.updated") return;
     const payload = event.payload;
     const runId = eventRunId(event);
@@ -1506,19 +1555,31 @@ export class T3AcpAgent {
   }
 
   private handleApproval(session: SessionState, view: TurnView, item: T3TurnItem): void {
-    // Lathe can only show a permission prompt inside a turn; mirrored runs are answered in T3.
-    if (view.mirrored) return;
     const requestId = item.requestId;
     if (typeof requestId !== "string") return;
-    let state = view.approvals.get(requestId);
+    const runId = typeof item.runId === "string" ? item.runId : view.runId;
+    let state = session.approvals.get(requestId);
     if (state === undefined) {
-      state = { requested: false, resolved: false };
-      view.approvals.set(requestId, state);
+      state = { requested: false, resolved: false, withdraw: undefined, runId };
+      session.approvals.set(requestId, state);
+    }
+    state.runId ??= runId;
+    const open = item.status === undefined || item.status === "pending" || item.status === "waiting" || item.status === "running";
+    // Answered elsewhere (T3's web or mobile app), or replayed from history.
+    if (!open) {
+      this.settleApproval(session, requestId);
+      return;
     }
     if (state.requested || state.resolved) return;
-    // Already answered elsewhere (T3's web or mobile app), or replayed from history.
-    if (item.status !== undefined && item.status !== "pending" && item.status !== "waiting" && item.status !== "running") return;
+    // Its run already ended.
+    if (runId !== undefined && terminalOutcome(session.runs.get(runId)) !== undefined) return;
+    // A resumed session sends nothing while taking in its history.
+    if (session.muted || session.closed) return;
     state.requested = true;
+    // A run T3 started on its own has no editor turn: the prompt shows on its card, and if the editor
+    // drops it unanswered, the approval stays open in T3 instead of being declined.
+    const withdraw = new AbortController();
+    state.withdraw = withdraw;
 
     const descriptor = describeToolItem(item, session.cwd);
     if (descriptor === undefined) return;
@@ -1541,33 +1602,49 @@ export class T3AcpAgent {
     void session.notifications
       .then(() => {
         // Answered elsewhere, or the prompt ended, while earlier updates were being sent.
-        if (state?.resolved === true || view.outcome !== undefined) return undefined;
-        return session.client.request(acp.methods.client.session.requestPermission, { sessionId: session.sessionId, toolCall, options });
+        if (state?.resolved === true || view.outcome !== undefined || withdraw.signal.aborted || session.closed) return undefined;
+        return session.client.request(
+          acp.methods.client.session.requestPermission,
+          { sessionId: session.sessionId, toolCall, options },
+          { cancellationSignal: withdraw.signal, stopWaitingOnCancel: true },
+        );
       })
       .then(async (response) => {
-        if (response === undefined || state?.resolved === true || view.outcome !== undefined) return;
+        if (state !== undefined) state.withdraw = undefined;
+        if (response === undefined || state?.resolved === true || view.outcome !== undefined || session.closed) return;
         if (response.outcome.outcome === "cancelled") {
-          await this.respondToApproval(session, view, requestId, "cancel");
+          // Left open for T3 to answer; a reopened session asks again.
+          if (view.mirrored) return;
+          await this.respondToApproval(session, requestId, "cancel");
           return;
         }
         const decision = decisionByOptionId.get(response.outcome.optionId);
         if (decision === undefined) {
+          if (view.mirrored) {
+            warn(`the editor selected an unknown permission option ${response.outcome.optionId}; leaving it for T3`);
+            return;
+          }
           warn(`the editor selected an unknown permission option ${response.outcome.optionId}; declining`);
-          await this.respondToApproval(session, view, requestId, "decline");
+          await this.respondToApproval(session, requestId, "decline");
           return;
         }
-        await this.respondToApproval(session, view, requestId, decision);
+        await this.respondToApproval(session, requestId, decision);
       })
       .catch(async (error: unknown) => {
+        if (state !== undefined) state.withdraw = undefined;
+        // Withdrawn because it was settled some other way.
+        if (withdraw.signal.aborted || session.closed) return;
         warn(`permission prompt failed: ${describeError(error)}`);
         if (view.outcome !== undefined) return;
+        // A run with no editor turn can still be answered in T3.
+        if (view.mirrored) return;
         // Otherwise the T3 run would wait on this approval forever.
-        await this.respondToApproval(session, view, requestId, "decline");
+        await this.respondToApproval(session, requestId, "decline");
       });
   }
 
-  private async respondToApproval(session: SessionState, view: TurnView, requestId: string, decision: string): Promise<void> {
-    const state = view.approvals.get(requestId);
+  private async respondToApproval(session: SessionState, requestId: string, decision: string): Promise<void> {
+    const state = session.approvals.get(requestId);
     if (state?.resolved === true) return;
     if (state !== undefined) state.resolved = true;
     try {
@@ -1595,6 +1672,7 @@ export class T3AcpAgent {
     active.outcome = outcome;
     if (active.cancelFallback !== undefined) clearTimeout(active.cancelFallback);
     active.cancelFallback = undefined;
+    if (active.runId !== undefined) this.settleRunApprovals(session, active.runId);
     this.closeQueuedCard(session, active, outcome);
     if (outcome === "completed" && !active.seenAssistantText && active.lastAssistantMessage !== undefined) {
       const message = active.lastAssistantMessage;

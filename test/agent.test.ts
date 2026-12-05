@@ -160,7 +160,9 @@ class FakeT3 {
 interface Editor {
   readonly updates: acp.SessionUpdate[];
   readonly permissionRequests: acp.RequestPermissionRequest[];
-  permissionAnswer: (request: acp.RequestPermissionRequest) => acp.RequestPermissionResponse;
+  permissionAnswer: (request: acp.RequestPermissionRequest, signal: AbortSignal) => acp.RequestPermissionResponse | Promise<acp.RequestPermissionResponse>;
+  /** Permission prompts the adapter took back before they were answered. */
+  withdrawn: number;
 }
 
 async function withAgent(
@@ -172,6 +174,7 @@ async function withAgent(
   const editor: Editor = {
     updates: [],
     permissionRequests: [],
+    withdrawn: 0,
     permissionAnswer: (request) => ({ outcome: { outcome: "selected", optionId: request.options[0]!.optionId } }),
   };
   const app = acp.client({ name: "test-editor" });
@@ -180,7 +183,10 @@ async function withAgent(
   });
   app.onRequest(acp.methods.client.session.requestPermission, (context) => {
     editor.permissionRequests.push(context.params);
-    return editor.permissionAnswer(context.params);
+    context.signal.addEventListener("abort", () => {
+      editor.withdrawn += 1;
+    });
+    return editor.permissionAnswer(context.params, context.signal);
   });
   try {
     await app.connectWith(agent.app(), async (context) => {
@@ -1611,5 +1617,246 @@ test("a menu change queued behind another is dropped once the session closes", a
     await first.catch(() => undefined);
     await assert.rejects(second, /Unknown session/);
     assert.deepEqual(fake.threadCommands.map((command) => command.runtimeMode), ["auto"]);
+  });
+});
+
+/** An editor that keeps permission prompts open until they are withdrawn. */
+function holdPrompts(editor: Editor): void {
+  editor.permissionAnswer = (_request, signal) =>
+    new Promise((resolve) => {
+      signal.addEventListener("abort", () => resolve({ outcome: { outcome: "cancelled" } }));
+    });
+}
+
+test("an approval in a run T3 started is asked in the editor and the answer goes to T3", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context, editor) => {
+    const sessionId = await newSession(context, fake);
+    await startThread(context, fake, sessionId);
+    fake.item("run-phone", { id: "approval-9", type: "approval_request", status: "pending", requestId: "req-9", requestKind: "command", prompt: "Allow npm test?" });
+    await waitFor(() => fake.responses.length === 1);
+    assert.equal(editor.permissionRequests.length, 1);
+    assert.deepEqual(fake.responses, [{ requestId: "req-9", decision: "accept" }]);
+  });
+});
+
+test("a prompt for a T3-started run is withdrawn once the approval is answered in T3", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context, editor) => {
+    const sessionId = await newSession(context, fake);
+    await startThread(context, fake, sessionId);
+    holdPrompts(editor);
+    fake.item("run-phone", { id: "approval-9", type: "approval_request", status: "pending", requestId: "req-9", requestKind: "command", prompt: "Allow npm test?" });
+    await waitFor(() => editor.permissionRequests.length === 1);
+    fake.emit({ type: "runtime-request.updated", payload: { id: "req-9", status: "resolved" } });
+    await waitFor(() => editor.withdrawn === 1);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(fake.responses, [], "nothing is sent for an approval T3 already has");
+  });
+});
+
+test("a prompt for a T3-started run that the editor drops leaves the approval open in T3", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context, editor) => {
+    const sessionId = await newSession(context, fake);
+    await startThread(context, fake, sessionId);
+    editor.permissionAnswer = () => ({ outcome: { outcome: "cancelled" } });
+    fake.item("run-phone", { id: "approval-9", type: "approval_request", status: "pending", requestId: "req-9", requestKind: "command", prompt: "Allow npm test?" });
+    await waitFor(() => editor.permissionRequests.length === 1);
+    fake.item("run-phone", { id: "approval-9", type: "approval_request", status: "pending", requestId: "req-9", requestKind: "command", prompt: "Allow npm test?" });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(fake.responses, []);
+    assert.equal(editor.permissionRequests.length, 1, "not asked again in the same session");
+  });
+});
+
+test("closing a session withdraws its open prompts", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context, editor) => {
+    const sessionId = await newSession(context, fake);
+    await startThread(context, fake, sessionId);
+    holdPrompts(editor);
+    fake.item("run-phone", { id: "approval-9", type: "approval_request", status: "pending", requestId: "req-9", requestKind: "command", prompt: "Allow npm test?" });
+    await waitFor(() => editor.permissionRequests.length === 1);
+    await context.request(acp.methods.agent.session.close, { sessionId });
+    await waitFor(() => editor.withdrawn === 1);
+    assert.deepEqual(fake.responses, []);
+  });
+});
+
+test("reopening a thread with an open approval asks for it", async () => {
+  const fake = new FakeT3();
+  fake.shellThreads = [shellThread("t-5")];
+  fake.runs = [{ id: "run-phone", status: "waiting" }];
+  fake.turnItems = [
+    { id: "approval-9", type: "approval_request", runId: "run-phone", ordinal: 1, status: "pending", requestId: "req-9", requestKind: "command", prompt: "Allow npm test?" },
+  ];
+  await withAgent(fake, async (context, editor) => {
+    await context.request(acp.methods.agent.session.load, { sessionId: "t-5", cwd: fake.workspace, mcpServers: [] });
+    await waitFor(() => fake.responses.length === 1);
+    assert.equal(editor.permissionRequests.length, 1);
+  });
+});
+
+test("the waiting card says what it waits for", async () => {
+  const fake = new FakeT3();
+  fake.runs = [{ id: "run-other", status: "running" }];
+  await withAgent(fake, async (context, editor) => {
+    const sessionId = await newSession(context, fake);
+    fake.onDispatch = (messageId) => {
+      fake.emit({ type: "run.created", payload: { id: "run-mine", userMessageId: messageId, status: "cancelled" } });
+    };
+    await prompt(context, sessionId, "after that");
+    const card = editor.updates.find((update) => update.sessionUpdate === "tool_call") as acp.ToolCall | undefined;
+    assert.deepEqual((card?.rawInput as { waitingFor?: unknown } | undefined)?.waitingFor, ["run-other"]);
+  });
+});
+
+function phoneApproval(fake: FakeT3, status = "pending"): void {
+  fake.item("run-phone", { id: "approval-9", type: "approval_request", status, requestId: "req-9", requestKind: "command", prompt: "Allow npm test?" });
+}
+
+test("an approval settled in T3 while an editor prompt waits behind its run is withdrawn", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context, editor) => {
+    const sessionId = await newSession(context, fake);
+    await startThread(context, fake, sessionId);
+    holdPrompts(editor);
+    fake.emit({ type: "run.created", payload: { id: "run-phone", status: "running" } });
+    phoneApproval(fake);
+    await waitFor(() => editor.permissionRequests.length === 1);
+    fake.onDispatch = (messageId) => fake.emit({ type: "run.created", payload: { id: "run-mine", userMessageId: messageId, status: "queued" } });
+    const queued = prompt(context, sessionId, "after that");
+    await waitFor(() => fake.dispatched.length === 2);
+    fake.emit({ type: "runtime-request.updated", payload: { id: "req-9", status: "resolved" } });
+    await waitFor(() => editor.withdrawn === 1);
+    fake.emit({ type: "run.updated", payload: { id: "run-mine", status: "completed" } });
+    await queued;
+    assert.deepEqual(fake.responses, []);
+  });
+});
+
+test("an approval settled before its run's first item is never asked", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context, editor) => {
+    const sessionId = await newSession(context, fake);
+    await startThread(context, fake, sessionId);
+    fake.emit({ type: "runtime-request.updated", payload: { id: "req-9", status: "resolved" } });
+    phoneApproval(fake);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(editor.permissionRequests.length, 0);
+  });
+});
+
+test("a T3-started run that ends takes its open prompt with it", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context, editor) => {
+    const sessionId = await newSession(context, fake);
+    await startThread(context, fake, sessionId);
+    holdPrompts(editor);
+    phoneApproval(fake);
+    await waitFor(() => editor.permissionRequests.length === 1);
+    fake.emit({ type: "run.updated", payload: { id: "run-phone", status: "cancelled" } });
+    await waitFor(() => editor.withdrawn === 1);
+    assert.deepEqual(fake.responses, []);
+  });
+});
+
+test("an editor prompt whose run fails withdraws its open approval", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context, editor) => {
+    const sessionId = await newSession(context, fake);
+    holdPrompts(editor);
+    runOnDispatch(fake, "run-1", () => {
+      fake.item("run-1", { id: "approval-1", type: "approval_request", status: "pending", requestId: "req-1", requestKind: "command", prompt: "Allow make?" });
+    });
+    const finished = prompt(context, sessionId, "build it");
+    await waitFor(() => editor.permissionRequests.length === 1);
+    fake.emit({ type: "run.updated", payload: { id: "run-1", status: "failed" } });
+    await assert.rejects(finished);
+    await waitFor(() => editor.withdrawn === 1);
+    assert.deepEqual(fake.responses, []);
+  });
+});
+
+test("an unknown option picked for a T3-started run declines nothing", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context, editor) => {
+    const sessionId = await newSession(context, fake);
+    await startThread(context, fake, sessionId);
+    editor.permissionAnswer = () => ({ outcome: { outcome: "selected", optionId: "unexpected" } });
+    phoneApproval(fake);
+    await waitFor(() => editor.permissionRequests.length === 1);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(fake.responses, []);
+  });
+});
+
+test("an approval reported settled before it was reported open is not asked", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context, editor) => {
+    const sessionId = await newSession(context, fake);
+    await startThread(context, fake, sessionId);
+    phoneApproval(fake, "completed");
+    phoneApproval(fake, "pending");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(editor.permissionRequests.length, 0);
+  });
+});
+
+test("a reconnect snapshot withdraws prompts settled while cut off", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context, editor) => {
+    const sessionId = await newSession(context, fake);
+    await startThread(context, fake, sessionId);
+    holdPrompts(editor);
+    phoneApproval(fake);
+    await waitFor(() => editor.permissionRequests.length === 1);
+    fake.runs = [{ id: "run-phone", status: "completed" }];
+    fake.live.fail(new Error("socket closed"));
+    await waitFor(() => editor.withdrawn === 1, 3_000);
+    assert.deepEqual(fake.responses, []);
+  });
+});
+
+test("resuming a thread with an open approval does not ask before the response", async () => {
+  const fake = new FakeT3();
+  fake.shellThreads = [shellThread("t-6")];
+  fake.runs = [{ id: "run-phone", status: "waiting" }];
+  fake.turnItems = [
+    { id: "approval-9", type: "approval_request", runId: "run-phone", ordinal: 1, status: "pending", requestId: "req-9", requestKind: "command", prompt: "Allow npm test?" },
+  ];
+  await withAgent(fake, async (context, editor) => {
+    await context.request(acp.methods.agent.session.resume, { sessionId: "t-6", cwd: fake.workspace });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(editor.permissionRequests.length, 0);
+  });
+});
+
+test("a reconnect snapshot withdraws a prompt answered while cut off in a run still going", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context, editor) => {
+    const sessionId = await newSession(context, fake);
+    await startThread(context, fake, sessionId);
+    holdPrompts(editor);
+    phoneApproval(fake);
+    await waitFor(() => editor.permissionRequests.length === 1);
+    fake.runs = [{ id: "run-phone", status: "running" }];
+    fake.turnItems = [{ id: "approval-9", type: "approval_request", runId: "run-phone", ordinal: 1, status: "completed", requestId: "req-9", requestKind: "command", prompt: "Allow npm test?" }];
+    fake.live.fail(new Error("socket closed"));
+    await waitFor(() => editor.withdrawn === 1, 3_000);
+    assert.deepEqual(fake.responses, []);
+  });
+});
+
+test("an open status other than pending does not settle an approval", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context, editor) => {
+    const sessionId = await newSession(context, fake);
+    await startThread(context, fake, sessionId);
+    fake.emit({ type: "runtime-request.updated", payload: { id: "req-9" } });
+    phoneApproval(fake);
+    await waitFor(() => fake.responses.length === 1);
+    assert.equal(editor.permissionRequests.length, 1);
   });
 });
