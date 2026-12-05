@@ -250,6 +250,17 @@ export class T3Client {
     });
   }
 
+  /** Answers an agent's question, keyed by question id, as T3's own app does. */
+  async answerUserInput(threadId: string, requestId: string, answers: Record<string, string | string[]>): Promise<void> {
+    await this.dispatch({
+      type: "runtime-request.respond",
+      commandId: randomUUID(),
+      threadId,
+      requestId,
+      answers,
+    });
+  }
+
   /** The full turn item; subscriptions omit file-change text and command output. */
   async turnItem(threadId: string, itemId: string): Promise<unknown> {
     const result = await this.rpc<{ item?: unknown }>("orchestration.getTurnItem", { threadId, itemId });

@@ -284,3 +284,47 @@ test("mention paths survive odd names, Windows forms and other range styles", ()
   const many = promptFromBlocks([{ type: "resource", resource: { uri: "zed:///agent/diagnostics", text: "`a` ".repeat(130000) } }]);
   assert.ok(many.startsWith("zed:///agent/diagnostics:\n```\n"));
 });
+
+test("questionForm matches T3's answers: option values, labels, typed text and multi-select", async () => {
+  const { questionForm } = await import("../src/t3/map.js");
+  const form = questionForm({
+    type: "user_input_request",
+    requestId: "r",
+    questions: [
+      { id: "a", header: "A", question: "Pick one", options: [{ label: "One", description: "1", value: "one" }, { label: "Two", description: "2" }] },
+      { id: "b", header: "B", question: "Pick some", multiSelect: true, options: [{ label: "X", description: "x" }, { label: "Y", description: "y" }] },
+      { id: "c", header: "C", question: "Anything else?", options: [], required: false },
+      { id: "d", header: "D", question: "Strict", allowCustomAnswer: false, options: [{ label: "Yes", description: "y" }] },
+    ],
+  });
+  assert.ok(form);
+  assert.deepEqual(form.requestedSchema.required, ["q3"]);
+  assert.equal(form.requestedSchema.properties?.q3_other, undefined, "no typed answer when T3 forbids it");
+  assert.deepEqual(form.answers({ q0: "one", q1: ["X", "nope"], q3: "Yes" }), { a: "one", b: ["X"], c: "", d: "Yes" });
+  assert.deepEqual(form.answers({ q0: "Two", q0_other: "  Three ", q1_other: "Z", q3: "Yes" }), { a: "Three", b: "Z", c: "", d: "Yes" });
+  assert.equal(form.answers({ q1: ["X"], q3: "Yes" }), undefined, "a required question left empty");
+  assert.equal(questionForm({ type: "user_input_request", responseMode: "message", questions: [{ id: "a", question: "Q", options: [] }] }), undefined);
+});
+
+test("questionForm follows T3 on optional multi-selects and strict minimum counts", async () => {
+  const { questionForm } = await import("../src/t3/map.js");
+  const loose = questionForm({ type: "user_input_request", questions: [{ id: "tags", question: "Tags?", multiSelect: true, allowCustomAnswer: false, options: [{ label: "A", description: "a" }] }] });
+  assert.ok(loose);
+  assert.equal(loose.requestedSchema.required, undefined, "a multi-select is optional unless marked required");
+  assert.deepEqual(loose.answers({ q0: [] }), { tags: [] });
+  const strict = questionForm({
+    type: "user_input_request",
+    questions: [{ id: "picks", question: "Pick 2", multiSelect: true, required: true, minSelections: 2, options: [{ label: "A", description: "a" }, { label: "B", description: "b" }] }],
+  });
+  assert.ok(strict);
+  assert.equal(strict.requestedSchema.properties?.q0_other, undefined, "only checked options count");
+  assert.equal(strict.answers({ q0: ["A"] }), undefined);
+  assert.deepEqual(strict.answers({ q0: ["A", "B"] }), { picks: ["A", "B"] });
+  const optionalMinimum = questionForm({
+    type: "user_input_request",
+    questions: [{ id: "tags", question: "Two or none", multiSelect: true, minSelections: 2, options: [{ label: "A", description: "a" }, { label: "B", description: "b" }] }],
+  });
+  assert.ok(optionalMinimum);
+  assert.equal(optionalMinimum.answers({ q0: ["A"] }), undefined, "too few checked");
+  assert.deepEqual(optionalMinimum.answers({ q0: [] }), { tags: [] });
+});

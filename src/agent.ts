@@ -21,6 +21,7 @@ import {
 import {
   DeltaTracker,
   approvalOptions,
+  questionForm,
   describeToolItem,
   firstLine,
   nativeItemKey,
@@ -61,6 +62,7 @@ export type T3Api = Pick<
   | "stopThread"
   | "stopSubagent"
   | "respondToRuntimeRequest"
+  | "answerUserInput"
   | "turnItem"
   | "close"
 >;
@@ -229,6 +231,10 @@ interface SessionState {
   /** Tool calls keyed by the provider's native item, so an approval reuses its command's card. */
   readonly nativeToolCalls: Map<string, string>;
   readonly nativeToolItemsSeen: Set<string>;
+  /** Native items a question shares with the tool that asked it (Claude's AskUserQuestion); the question owns the card. */
+  readonly questionItems: Set<string>;
+  /** Questions the editor's form didn't answer; their cards send the user to T3. */
+  readonly questionsLeftToT3: Set<string>;
   notifications: Promise<void>;
   stream: RpcStream | undefined;
   snapshotSeen: boolean;
@@ -287,6 +293,8 @@ function createSessionState(
     ownMessageIds: new Set(),
     nativeToolCalls: new Map(),
     nativeToolItemsSeen: new Set(),
+    questionItems: new Set(),
+    questionsLeftToT3: new Set(),
     notifications: Promise.resolve(),
     stream: undefined,
     snapshotSeen: false,
@@ -436,6 +444,8 @@ export class T3AcpAgent {
   private closed = false;
   /** Whether the editor shows ACP subagents; otherwise T3 subagents are plain tool cards. */
   private acceptsSubagents = false;
+  /** The editor shows ACP forms (elicitation), so T3's questions can be answered there. */
+  private acceptsForms = false;
   private runningFetches = 0;
   private listShell: { shell: T3Shell; at: number } | undefined;
   private readonly fetchQueue: Array<() => void> = [];
@@ -466,6 +476,7 @@ export class T3AcpAgent {
 
   private initialize(params: acp.InitializeRequest): acp.InitializeResponse {
     this.acceptsSubagents = params.clientCapabilities?.subagents != null;
+    this.acceptsForms = params.clientCapabilities?.elicitation?.form != null;
     return {
       protocolVersion: 1,
       agentCapabilities: {
@@ -1191,7 +1202,7 @@ export class T3AcpAgent {
     // Approvals answered while cut off, in runs still going.
     if (Array.isArray(projection.turnItems)) {
       for (const item of projection.turnItems) {
-        if (!isObject(item) || item.type !== "approval_request" || typeof item.requestId !== "string") continue;
+        if (!isObject(item) || (item.type !== "approval_request" && item.type !== "user_input_request") || typeof item.requestId !== "string") continue;
         const open = item.status === undefined || item.status === "pending" || item.status === "waiting" || item.status === "running";
         if (!open && session.approvals.has(item.requestId)) this.settleApproval(session, item.requestId);
       }
@@ -1604,6 +1615,11 @@ export class T3AcpAgent {
         this.handleApproval(session, view, item);
         return;
       }
+      case "user_input_request": {
+        this.sendTool(session, view, item);
+        this.handleQuestion(session, view, item);
+        return;
+      }
       case "subagent":
         this.handleSubagentItem(session, view, item);
         return;
@@ -1623,11 +1639,13 @@ export class T3AcpAgent {
       case "handoff":
       case "fork":
       case "thread_created":
-      case "user_input_request":
+        return;
+      // Plans, and requests only T3 can answer (secrets stay out of the editor): cards.
       case "proposed_plan":
       case "secret_request":
       case "link_request":
       case "feedback_request":
+        this.sendTool(session, view, item);
         return;
       default: {
         this.sendTool(session, view, item);
@@ -1651,7 +1669,8 @@ export class T3AcpAgent {
   }
 
   private sendTool(session: SessionState, view: TurnView, item: T3TurnItem): void {
-    const described = describeToolItem(item, session.cwd);
+    const questionForms = this.acceptsForms && !(typeof item.requestId === "string" && session.questionsLeftToT3.has(item.requestId));
+    const described = describeToolItem(item, session.cwd, { questionForms });
     if (described === undefined) {
       if (typeof item.type === "string") debug(`ignored unsupported turn item ${item.type}`);
       return;
@@ -1660,6 +1679,11 @@ export class T3AcpAgent {
     const key = nativeItemKey(item);
     // Once the gated tool's own item exists, it owns the card; the approval only adds the prompt.
     if (item.type === "approval_request" && key !== undefined && session.nativeToolItemsSeen.has(key)) return;
+    // The asking tool's own updates (its raw input) would replace the question and its answer.
+    if (key !== undefined) {
+      if (item.type === "user_input_request") session.questionItems.add(key);
+      else if (session.questionItems.has(key)) return;
+    }
     const previous = view.toolStates.get(toolCallId);
     // Subscriptions and snapshots leave out output and edit text; keep what a full fetch already showed.
     const omitted =
@@ -1702,9 +1726,13 @@ export class T3AcpAgent {
     });
   }
 
-  private handleApproval(session: SessionState, view: TurnView, item: T3TurnItem): void {
+  /**
+   * Tracks a T3 runtime request (approval or question) and, when the editor should ask it now, marks it
+   * asked and returns its state and the controller that withdraws the editor's prompt.
+   */
+  private beginRequest(session: SessionState, view: TurnView, item: T3TurnItem): { requestId: string; state: ApprovalState; withdraw: AbortController } | undefined {
     const requestId = item.requestId;
-    if (typeof requestId !== "string") return;
+    if (typeof requestId !== "string") return undefined;
     const runId = typeof item.runId === "string" ? item.runId : view.runId;
     let state = session.approvals.get(requestId);
     if (state === undefined) {
@@ -1716,18 +1744,25 @@ export class T3AcpAgent {
     // Answered elsewhere (T3's web or mobile app), or replayed from history.
     if (!open) {
       this.settleApproval(session, requestId);
-      return;
+      return undefined;
     }
-    if (state.requested || state.resolved) return;
+    if (state.requested || state.resolved) return undefined;
     // Its run already ended.
-    if (runId !== undefined && terminalOutcome(session.runs.get(runId)) !== undefined) return;
+    if (runId !== undefined && terminalOutcome(session.runs.get(runId)) !== undefined) return undefined;
     // A resumed session sends nothing while taking in its history.
-    if (session.muted || session.closed) return;
+    if (session.muted || session.closed) return undefined;
     state.requested = true;
-    // A run T3 started on its own has no editor turn: the prompt shows on its card, and if the editor
-    // drops it unanswered, the approval stays open in T3 instead of being declined.
     const withdraw = new AbortController();
     state.withdraw = withdraw;
+    return { requestId, state, withdraw };
+  }
+
+  private handleApproval(session: SessionState, view: TurnView, item: T3TurnItem): void {
+    const begun = this.beginRequest(session, view, item);
+    if (begun === undefined) return;
+    const { requestId, state, withdraw } = begun;
+    // A run T3 started on its own has no editor turn: the prompt shows on its card, and if the editor
+    // drops it unanswered, the approval stays open in T3 instead of being declined.
 
     const descriptor = describeToolItem(item, session.cwd);
     if (descriptor === undefined) return;
@@ -1799,6 +1834,78 @@ export class T3AcpAgent {
       await this.client.respondToRuntimeRequest(threadOf(session), requestId, decision);
     } catch (error) {
       warn(`could not answer T3 approval ${requestId}: ${describeError(error)}`);
+    }
+  }
+
+  /**
+   * A question from the agent, asked as an ACP form on its card when the editor shows forms. Without
+   * one (or for questions a form can't carry), the card tells the user to answer in T3.
+   */
+  private handleQuestion(session: SessionState, view: TurnView, item: T3TurnItem): void {
+    if (!this.acceptsForms) return;
+    const form = questionForm(item);
+    if (form === undefined) return;
+    const begun = this.beginRequest(session, view, item);
+    if (begun === undefined) return;
+    const { requestId, state, withdraw } = begun;
+    const described = describeToolItem(item, session.cwd, { questionForms: true });
+    const cardId = described === undefined ? undefined : this.resolveToolCallId(session, item, described.toolCallId);
+    const toolCallId = cardId !== undefined && view.toolStates.has(cardId) ? cardId : undefined;
+    // The card must reach the editor before the form that points at it.
+    void session.notifications
+      .then(() => {
+        if (state.resolved || view.outcome !== undefined || withdraw.signal.aborted || session.closed) return undefined;
+        return session.client.request(
+          acp.methods.client.elicitation.create,
+          {
+            mode: "form",
+            sessionId: session.sessionId,
+            ...(toolCallId === undefined ? {} : { toolCallId }),
+            message: form.message,
+            requestedSchema: form.requestedSchema,
+          },
+          { cancellationSignal: withdraw.signal, stopWaitingOnCancel: true },
+        );
+      })
+      .then(async (response) => {
+        state.withdraw = undefined;
+        if (response === undefined || state.resolved || view.outcome !== undefined || session.closed) return;
+        if (response.action === "accept") {
+          const content = isObject(response.content) ? response.content : {};
+          const answers = form.answers(content);
+          if (answers !== undefined) {
+            await this.answerQuestion(session, requestId, answers);
+            return;
+          }
+          warn(`the editor's answer to T3 question ${requestId} left a required question empty`);
+        }
+        // T3 won't dismiss a live question ("answer it or stop the turn"), so it stays open there.
+        this.leaveQuestionToT3(session, view, item, requestId);
+      })
+      .catch((error: unknown) => {
+        state.withdraw = undefined;
+        // Withdrawn because it was settled some other way.
+        if (withdraw.signal.aborted || session.closed || state.resolved) return;
+        warn(`question form failed: ${describeError(error)}`);
+        this.leaveQuestionToT3(session, view, item, requestId);
+      });
+  }
+
+  /** The card now tells the user to answer in T3 or stop the turn. */
+  private leaveQuestionToT3(session: SessionState, view: TurnView, item: T3TurnItem, requestId: string): void {
+    if (session.closed) return;
+    session.questionsLeftToT3.add(requestId);
+    this.sendTool(session, view, item);
+  }
+
+  private async answerQuestion(session: SessionState, requestId: string, answers: Record<string, string | string[]>): Promise<void> {
+    const state = session.approvals.get(requestId);
+    if (state?.resolved === true) return;
+    if (state !== undefined) state.resolved = true;
+    try {
+      await this.client.answerUserInput(threadOf(session), requestId, answers);
+    } catch (error) {
+      warn(`could not answer T3 question ${requestId}: ${describeError(error)}`);
     }
   }
 

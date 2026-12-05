@@ -24,6 +24,7 @@ class FakeT3 {
   readonly subscriptions: Subscription[] = [];
   readonly dispatched: Array<{ messageId: string; queue: boolean; text: string }> = [];
   readonly responses: Array<{ requestId: string; decision: string }> = [];
+  readonly questionAnswers: Array<{ requestId: string; answers: Record<string, string | string[]> }> = [];
   readonly cancelledQueued: string[] = [];
   readonly interrupted: Array<{ threadId: string; runId: string }> = [];
   readonly stoppedSubagents: Array<{ threadId: string; runId: string; subagentId: string }> = [];
@@ -149,6 +150,9 @@ class FakeT3 {
         this.responses.push({ requestId, decision });
         this.responseThreads.push(threadId);
       },
+      answerUserInput: async (_threadId: string, requestId: string, answers: Record<string, string | string[]>) => {
+        this.questionAnswers.push({ requestId, answers });
+      },
       turnItem: async (_threadId: string, itemId: string) => {
         this.turnItemCalls += 1;
         await this.turnItemGate;
@@ -193,14 +197,18 @@ interface Editor {
   permissionAnswer: (request: acp.RequestPermissionRequest, signal: AbortSignal) => acp.RequestPermissionResponse | Promise<acp.RequestPermissionResponse>;
   /** Permission prompts the adapter took back before they were answered. */
   withdrawn: number;
+  readonly forms: acp.CreateElicitationRequest[];
+  formAnswer: (request: acp.CreateElicitationRequest, signal: AbortSignal) => acp.CreateElicitationResponse | Promise<acp.CreateElicitationResponse>;
+  /** Forms the adapter took back before they were answered. */
+  formsWithdrawn: number;
 }
 
 async function withAgent(
   fake: FakeT3,
   body: (context: acp.ClientContext, editor: Editor, agent: T3AcpAgent) => Promise<void>,
-  options: { reconnectGraceMs?: number; ignoreReplayedChoicesMs?: number; subagents?: boolean } = {},
+  options: { reconnectGraceMs?: number; ignoreReplayedChoicesMs?: number; subagents?: boolean; forms?: boolean } = {},
 ): Promise<void> {
-  const { subagents, ...agentOptions } = options;
+  const { subagents, forms, ...agentOptions } = options;
   const agent = new T3AcpAgent({ ignoreReplayedChoicesMs: 0, ...agentOptions }, fake.api());
   const editor: Editor = {
     updates: [],
@@ -208,6 +216,9 @@ async function withAgent(
     permissionRequests: [],
     withdrawn: 0,
     permissionAnswer: (request) => ({ outcome: { outcome: "selected", optionId: request.options[0]!.optionId } }),
+    forms: [],
+    formsWithdrawn: 0,
+    formAnswer: () => ({ action: "cancel" }),
   };
   const app = acp.client({ name: "test-editor" });
   app.onNotification(acp.methods.client.session.update, (context) => {
@@ -221,9 +232,19 @@ async function withAgent(
     });
     return editor.permissionAnswer(context.params, context.signal);
   });
+  app.onRequest(acp.methods.client.elicitation.create, (context) => {
+    editor.forms.push(context.params);
+    context.signal.addEventListener("abort", () => {
+      editor.formsWithdrawn += 1;
+    });
+    return editor.formAnswer(context.params, context.signal);
+  });
   try {
     await app.connectWith(agent.app(), async (context) => {
-      await context.request(acp.methods.agent.initialize, { protocolVersion: 1, clientCapabilities: subagents === true ? { subagents: {} } : {} });
+      await context.request(acp.methods.agent.initialize, {
+        protocolVersion: 1,
+        clientCapabilities: { ...(subagents === true ? { subagents: {} } : {}), ...(forms === true ? { elicitation: { form: {} } } : {}) },
+      });
       await body(context, editor, agent);
     });
   } finally {
@@ -2236,5 +2257,226 @@ test("stopping a subagent uses the event's run when the item does not repeat it"
       assert.equal(fake.stoppedSubagents[0]?.runId, "run-phone");
     },
     { subagents: true },
+  );
+});
+
+const QUESTION = {
+  id: "ask-1",
+  type: "user_input_request",
+  status: "waiting",
+  requestId: "q-1",
+  questions: [
+    {
+      id: "auth",
+      header: "Auth",
+      question: "Which auth method?",
+      options: [
+        { label: "OAuth", description: "Sign in with a provider", value: "oauth" },
+        { label: "API key", description: "Paste a key" },
+      ],
+    },
+  ],
+};
+
+function cardsFor(editor: Editor, toolCallId: string): Array<Record<string, unknown>> {
+  return editor.updates.filter(
+    (update) => (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") && (update as { toolCallId: string }).toolCallId === toolCallId,
+  ) as unknown as Array<Record<string, unknown>>;
+}
+
+function cardText(card: Record<string, unknown> | undefined): string {
+  const content = (card?.content as Array<{ content?: { text?: string } }> | undefined) ?? [];
+  return content.map((block) => block.content?.text ?? "").join("\n");
+}
+
+test("an agent's question is asked as a form on its card, and the answer goes back to T3", async () => {
+  const fake = new FakeT3();
+  await withAgent(
+    fake,
+    async (context, editor) => {
+      const sessionId = await newSession(context, fake);
+      editor.formAnswer = () => ({ action: "accept", content: { q0: "oauth" } });
+      runOnDispatch(fake, "run-1", () => fake.item("run-1", QUESTION));
+      const finished = prompt(context, sessionId, "add auth");
+      await waitFor(() => fake.questionAnswers.length === 1);
+      assert.deepEqual(fake.questionAnswers, [{ requestId: "q-1", answers: { auth: "oauth" } }]);
+      const form = editor.forms[0] as unknown as { toolCallId?: string; requestedSchema: { properties: Record<string, unknown> } };
+      assert.equal(form.toolCallId, "question:q-1", "the form sits on the question's card");
+      assert.deepEqual(Object.keys(form.requestedSchema.properties), ["q0", "q0_other"]);
+      assert.equal(cardText(cardsFor(editor, "question:q-1")[0]), "Which auth method?\n- OAuth: Sign in with a provider\n- API key: Paste a key");
+
+      fake.item("run-1", { ...QUESTION, status: "completed", questionAnswer: { answers: { auth: "oauth" } } });
+      fake.emit({ type: "run.updated", payload: { id: "run-1", status: "completed" } });
+      assert.deepEqual(await finished, { stopReason: "end_turn" });
+      const last = cardsFor(editor, "question:q-1").at(-1);
+      assert.equal(last?.status, "completed");
+      assert.match(cardText(last), /Answer: OAuth/);
+    },
+    { forms: true },
+  );
+});
+
+for (const [name, answer] of [
+  ["declining", { action: "decline" }],
+  ["closing", { action: "cancel" }],
+  ["submitting empty", { action: "accept", content: {} }],
+] as const) {
+  test(`${name} a question's form leaves it open in T3 and says so on the card`, async () => {
+    const fake = new FakeT3();
+    await withAgent(
+      fake,
+      async (context, editor) => {
+        const sessionId = await newSession(context, fake);
+        editor.formAnswer = () => answer;
+        runOnDispatch(fake, "run-1", () => fake.item("run-1", QUESTION));
+        const finished = prompt(context, sessionId, "add auth");
+        await waitFor(() => /Answer it in T3 Code, or stop the turn/.test(cardText(cardsFor(editor, "question:q-1").at(-1))));
+        assert.equal(fake.questionAnswers.length, 0, "nothing is sent to T3");
+        // Answered in T3 afterwards.
+        fake.item("run-1", { ...QUESTION, status: "completed", questionAnswer: { answers: { auth: "API key" } } });
+        fake.emit({ type: "run.updated", payload: { id: "run-1", status: "completed" } });
+        await finished;
+        const last = cardsFor(editor, "question:q-1").at(-1);
+        assert.equal(last?.status, "completed");
+        assert.match(cardText(last), /Answer: API key/);
+        assert.equal(editor.forms.length, 1, "not asked again");
+      },
+      { forms: true },
+    );
+  });
+}
+
+test("a form the editor fails to show leaves the question to T3", async () => {
+  const fake = new FakeT3();
+  await withAgent(
+    fake,
+    async (context, editor) => {
+      const sessionId = await newSession(context, fake);
+      editor.formAnswer = () => {
+        throw new Error("no forms today");
+      };
+      runOnDispatch(fake, "run-1", () => fake.item("run-1", QUESTION));
+      const finished = prompt(context, sessionId, "add auth");
+      await waitFor(() => /Answer it in T3 Code/.test(cardText(cardsFor(editor, "question:q-1").at(-1))));
+      fake.emit({ type: "run.updated", payload: { id: "run-1", status: "completed" } });
+      await finished;
+      assert.equal(fake.questionAnswers.length, 0);
+    },
+    { forms: true },
+  );
+});
+
+test("a question settled while the editor was cut off takes its form back on reconnect", async () => {
+  const fake = new FakeT3();
+  await withAgent(
+    fake,
+    async (context, editor) => {
+      const sessionId = await newSession(context, fake);
+      editor.formAnswer = (_request, signal) => new Promise((resolve) => signal.addEventListener("abort", () => resolve({ action: "cancel" })));
+      runOnDispatch(fake, "run-1", () => fake.item("run-1", QUESTION));
+      const finished = prompt(context, sessionId, "add auth");
+      await waitFor(() => editor.forms.length === 1);
+      fake.runs = [{ id: "run-1", userMessageId: fake.dispatched[0]!.messageId, status: "running" }];
+      fake.turnItems = [{ ...QUESTION, runId: "run-1", status: "completed", questionAnswer: { answers: { auth: "oauth" } } }];
+      fake.live.fail(new Error("socket closed"));
+      await waitFor(() => editor.formsWithdrawn === 1);
+      fake.emit({ type: "run.updated", payload: { id: "run-1", status: "completed" } });
+      await finished;
+      assert.equal(fake.questionAnswers.length, 0);
+    },
+    { forms: true },
+  );
+});
+
+test("a question answered in T3 takes its form back from the editor", async () => {
+  const fake = new FakeT3();
+  await withAgent(
+    fake,
+    async (context, editor) => {
+      const sessionId = await newSession(context, fake);
+      editor.formAnswer = (_request, signal) => new Promise((resolve) => signal.addEventListener("abort", () => resolve({ action: "cancel" })));
+      runOnDispatch(fake, "run-1", () => fake.item("run-1", QUESTION));
+      const finished = prompt(context, sessionId, "add auth");
+      await waitFor(() => editor.forms.length === 1);
+      fake.emit({ type: "runtime-request.updated", payload: { id: "q-1", status: "resolved" } });
+      await waitFor(() => editor.formsWithdrawn === 1);
+      fake.emit({ type: "run.updated", payload: { id: "run-1", status: "completed" } });
+      await finished;
+      assert.equal(fake.questionAnswers.length, 0);
+    },
+    { forms: true },
+  );
+});
+
+test("without editor forms, a question's card says to answer in T3", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context, editor) => {
+    const sessionId = await newSession(context, fake);
+    runOnDispatch(fake, "run-1", () => {
+      fake.item("run-1", QUESTION);
+      fake.emit({ type: "run.updated", payload: { id: "run-1", status: "completed" } });
+    });
+    await prompt(context, sessionId, "add auth");
+    assert.equal(editor.forms.length, 0);
+    const card = cardsFor(editor, "question:q-1")[0];
+    assert.equal(card?.title, "Question: Which auth method?");
+    assert.match(cardText(card), /- OAuth: Sign in with a provider/);
+    assert.match(cardText(card), /Answer it in T3 Code, or stop the turn\./);
+  });
+});
+
+test("plans and requests only T3 can answer show as cards", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context, editor) => {
+    const sessionId = await newSession(context, fake);
+    runOnDispatch(fake, "run-1", () => {
+      fake.item("run-1", { id: "plan-1", type: "proposed_plan", status: "completed", planId: "p1", markdown: "# Plan\n1. Do it", streaming: false });
+      fake.item("run-1", { id: "secret-1", type: "secret_request", status: "waiting", label: "GitHub token", reason: "To open the PR", secretStatus: "pending" });
+      fake.item("run-1", { id: "link-1", type: "link_request", status: "completed", reason: "To run tests on the VPS", linkStatus: "declined" });
+      fake.item("run-1", { id: "fb-1", type: "feedback_request", status: "waiting", feedbackStatus: "pending", preview: { kind: "bug", subject: "Subagent tool failed", expected: "", actual: "", workaround: "", trace: null } });
+      fake.emit({ type: "run.updated", payload: { id: "run-1", status: "completed" } });
+    });
+    await prompt(context, sessionId, "plan it");
+    const plan = cardsFor(editor, "t3:plan-1")[0];
+    assert.equal(plan?.title, "Proposed plan");
+    assert.equal(cardText(plan), "# Plan\n1. Do it");
+    const secret = cardsFor(editor, "t3:secret-1")[0];
+    assert.equal(secret?.title, "T3 needs GitHub token");
+    assert.equal(secret?.status, "in_progress");
+    assert.match(cardText(secret), /Secrets never pass through the editor/);
+    const link = cardsFor(editor, "t3:link-1")[0];
+    assert.equal(link?.status, "failed", "declined");
+    assert.match(cardText(link), /To run tests on the VPS/);
+    assert.match(cardText(cardsFor(editor, "t3:fb-1")[0]), /Subagent tool failed/);
+  });
+});
+
+test("the question keeps the card it shares with the tool that asked it", async () => {
+  const fake = new FakeT3();
+  await withAgent(
+    fake,
+    async (context, editor) => {
+      const sessionId = await newSession(context, fake);
+      const nativeItemRef = { driver: "claudeAgent", nativeId: "toolu_ask" };
+      editor.formAnswer = () => ({ action: "accept", content: { q0: "oauth" } });
+      runOnDispatch(fake, "run-1", () => {
+        fake.item("run-1", { id: "tool-ask", type: "dynamic_tool", status: "running", toolName: "AskUserQuestion", title: "AskUserQuestion", nativeItemRef });
+        fake.item("run-1", { ...QUESTION, nativeItemRef });
+      });
+      const finished = prompt(context, sessionId, "add auth");
+      await waitFor(() => fake.questionAnswers.length === 1);
+      fake.item("run-1", { ...QUESTION, nativeItemRef, status: "completed", questionAnswer: { answers: { auth: "oauth" } } });
+      fake.item("run-1", { id: "tool-ask", type: "dynamic_tool", status: "completed", toolName: "AskUserQuestion", title: "AskUserQuestion", input: { questions: [] }, output: "{}", nativeItemRef });
+      fake.emit({ type: "run.updated", payload: { id: "run-1", status: "completed" } });
+      await finished;
+      const cards = editor.updates.filter((update) => update.sessionUpdate === "tool_call");
+      assert.equal(cards.length, 1, "one card for the tool and its question");
+      const toolCallId = (cards[0] as { toolCallId: string }).toolCallId;
+      assert.equal((editor.forms[0] as unknown as { toolCallId?: string }).toolCallId, toolCallId);
+      const last = cardsFor(editor, toolCallId).at(-1);
+      assert.equal(last?.title, "Question: Which auth method?");
+      assert.match(cardText(last), /Answer: OAuth/);
+    },
+    { forms: true },
   );
 });

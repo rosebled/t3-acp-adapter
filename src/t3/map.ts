@@ -42,6 +42,33 @@ export interface T3TurnItem {
   readonly driver?: string;
   readonly progress?: string;
   readonly result?: string | null;
+  /** On `user_input_request` items: what the agent asks, and the answer once given. */
+  readonly questions?: ReadonlyArray<T3Question>;
+  readonly questionAnswer?: { readonly answers?: Record<string, unknown> } | null;
+  /** `message`: the provider takes the answer as the next user message, not as a live reply. */
+  readonly responseMode?: string;
+  /** On `proposed_plan` items. */
+  readonly markdown?: string;
+  /** On `secret_request`, `link_request` and `feedback_request` items. */
+  readonly label?: string;
+  readonly url?: string;
+  readonly secretStatus?: string;
+  readonly linkStatus?: string;
+  readonly feedbackStatus?: string;
+  readonly preview?: unknown;
+}
+
+/** One question of a T3 `user_input_request`. */
+export interface T3Question {
+  readonly id?: string;
+  readonly header?: string;
+  readonly question?: string;
+  readonly options?: ReadonlyArray<{ label?: string; description?: string; value?: string }>;
+  readonly multiSelect?: boolean;
+  readonly minSelections?: number;
+  readonly allowCustomAnswer?: boolean;
+  readonly initialAnswer?: string;
+  readonly required?: boolean;
 }
 
 export interface ToolCallDescriptor {
@@ -210,7 +237,7 @@ export function toolCallIdFor(item: T3TurnItem): string {
 }
 
 /** Maps a T3 turn item to an ACP tool call, or undefined when the item is not tool-shaped. */
-export function describeToolItem(item: T3TurnItem, cwd: string): ToolCallDescriptor | undefined {
+export function describeToolItem(item: T3TurnItem, cwd: string, options: DescribeOptions = {}): ToolCallDescriptor | undefined {
   switch (item.type) {
     case "command_execution": {
       const command = typeof item.input === "string" ? item.input : "";
@@ -307,9 +334,229 @@ export function describeToolItem(item: T3TurnItem, cwd: string): ToolCallDescrip
         rawInput: { requestKind: item.requestKind, requestId },
       };
     }
+    case "user_input_request":
+      return describeQuestions(item, options);
+    case "proposed_plan": {
+      const markdown = typeof item.markdown === "string" ? item.markdown : "";
+      return {
+        toolCallId: toolCallIdFor(item),
+        title: "Proposed plan",
+        kind: "think",
+        status: item.streaming === true ? "in_progress" : item.status === "failed" || item.status === "cancelled" || item.status === "interrupted" ? "failed" : "completed",
+        ...(markdown.length > 0 ? { content: [textContent(markdown)] } : {}),
+      };
+    }
+    case "secret_request": {
+      const label = typeof item.label === "string" && item.label.length > 0 ? item.label : "a secret";
+      const reason = typeof item.reason === "string" ? item.reason.trim() : "";
+      const note = "Enter it in T3 Code. Secrets never pass through the editor.";
+      return {
+        toolCallId: toolCallIdFor(item),
+        title: `T3 needs ${label}`,
+        kind: "other",
+        status: requestCardStatus(item.secretStatus, "saved"),
+        content: [textContent(reason.length > 0 ? `${reason}\n\n${note}` : note)],
+      };
+    }
+    case "link_request": {
+      const reason = typeof item.reason === "string" ? item.reason.trim() : "";
+      const note = "Answer it in T3 Code.";
+      return {
+        toolCallId: toolCallIdFor(item),
+        title: "T3 wants to link another machine",
+        kind: "other",
+        status: requestCardStatus(item.linkStatus, "linked"),
+        content: [textContent(reason.length > 0 ? `${reason}\n\n${note}` : note)],
+      };
+    }
+    case "feedback_request": {
+      const preview = isRecord(item.preview) ? item.preview : undefined;
+      const summary = preview !== undefined && typeof preview.subject === "string" ? preview.subject.trim() : "";
+      const note = "Send or decline it in T3 Code.";
+      return {
+        toolCallId: toolCallIdFor(item),
+        title: "The agent wrote a feedback report for T3 Code",
+        kind: "other",
+        status: requestCardStatus(item.feedbackStatus, "sent"),
+        content: [textContent(summary.length > 0 ? `${summary}\n\n${note}` : note)],
+      };
+    }
     default:
       return undefined;
   }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** A card for something only T3 can answer: waiting, done, or turned down. */
+function requestCardStatus(status: string | undefined, done: string): acp.ToolCallStatus {
+  if (status === undefined || status === "pending") return "in_progress";
+  return status === done ? "completed" : "failed";
+}
+
+export interface DescribeOptions {
+  /** The editor shows question forms, so a question's card doesn't send the user to T3. */
+  readonly questionForms?: boolean;
+}
+
+function questionText(question: T3Question): string {
+  return (question.question ?? question.header ?? "").trim();
+}
+
+/** A question's answer as text, from the values T3 stores. */
+function answerText(question: T3Question, answer: unknown): string {
+  const values = Array.isArray(answer) ? answer : answer === undefined || answer === null ? [] : [answer];
+  const labels = values.map((value) => {
+    const text = typeof value === "string" ? value : JSON.stringify(value);
+    const option = question.options?.find((candidate) => (candidate.value ?? candidate.label) === text);
+    return option?.label ?? text;
+  });
+  return labels.length > 0 ? labels.join(", ") : "(no answer)";
+}
+
+function describeQuestions(item: T3TurnItem, options: DescribeOptions): ToolCallDescriptor {
+  const questions = item.questions ?? [];
+  const answers = item.questionAnswer?.answers;
+  const open = item.status === undefined || item.status === "pending" || item.status === "waiting" || item.status === "running";
+  const lines: string[] = [];
+  for (const question of questions) {
+    if (lines.length > 0) lines.push("");
+    lines.push(questionText(question));
+    if (answers !== undefined && typeof question.id === "string" && Object.hasOwn(answers, question.id)) {
+      lines.push(`Answer: ${answerText(question, answers[question.id])}`);
+      continue;
+    }
+    for (const option of question.options ?? []) {
+      const description = option.description?.trim();
+      lines.push(description !== undefined && description.length > 0 && description !== option.label ? `- ${option.label}: ${description}` : `- ${option.label}`);
+    }
+  }
+  const note = !open
+    ? undefined
+    : item.responseMode === "message"
+      ? "Reply in your next message, or answer it in T3 Code."
+      : options.questionForms !== true || questionForm(item) === undefined
+        ? "Answer it in T3 Code, or stop the turn."
+        : undefined;
+  if (note !== undefined) {
+    if (lines.length > 0) lines.push("");
+    lines.push(note);
+  }
+  const first = questions[0];
+  const title = questions.length === 1 && first !== undefined ? firstLine(questionText(first)) || "Question" : `${questions.length} questions`;
+  return {
+    toolCallId: `question:${item.requestId ?? item.id ?? "request"}`,
+    title: `Question: ${title}`,
+    kind: "other",
+    status: open ? "in_progress" : item.status === "completed" ? "completed" : "failed",
+    ...(lines.length > 0 ? { content: [textContent(lines.join("\n"))] } : {}),
+    rawInput: { requestId: item.requestId, questions },
+  };
+}
+
+export interface QuestionForm {
+  readonly message: string;
+  readonly requestedSchema: acp.ElicitationSchema;
+  /** T3's answers from the form's content, keyed by question id; undefined when a required answer is missing. */
+  readonly answers: (content: Record<string, unknown>) => Record<string, string | string[]> | undefined;
+}
+
+/**
+ * An ACP form for a T3 question, matching how T3's own app answers: a single choice is the option's
+ * value (or label), a multi-select is a list of them, and typed text replaces any choice. Undefined
+ * when the question can't be asked as a form.
+ */
+export function questionForm(item: T3TurnItem): QuestionForm | undefined {
+  const questions = item.questions ?? [];
+  if (questions.length === 0 || item.responseMode === "message") return undefined;
+  const properties: Record<string, acp.ElicitationPropertySchema> = {};
+  const required: string[] = [];
+  const readers: Array<(content: Record<string, unknown>) => { id: string; answer: string | string[] | undefined; required: boolean }> = [];
+  for (const [index, question] of questions.entries()) {
+    const id = question.id;
+    if (typeof id !== "string" || id.length === 0) return undefined;
+    const title = questionText(question);
+    if (title.length === 0) return undefined;
+    const choices = (question.options ?? []).flatMap((option) => {
+      const label = option.label?.trim();
+      if (label === undefined || label.length === 0) return [];
+      const description = option.description?.trim();
+      return [{ value: option.value ?? label, title: label, ...(description !== undefined && description.length > 0 && description !== label ? { description } : {}) }];
+    });
+    const multi = question.multiSelect === true;
+    // As in T3: a multi-select may be left empty unless marked required; other questions need an answer
+    // unless marked optional.
+    const isRequired = multi ? question.required === true : question.required !== false;
+    // A required multi-select with a minimum count takes only checked options.
+    const custom = question.allowCustomAnswer !== false && !(multi && question.required === true && question.minSelections !== undefined);
+    const choiceKey = `q${index}`;
+    const otherKey = `q${index}_other`;
+    const initial = typeof question.initialAnswer === "string" && question.initialAnswer.length > 0 ? question.initialAnswer : undefined;
+    if (choices.length === 0) {
+      properties[choiceKey] = { type: "string", title, ...(initial === undefined ? {} : { default: initial }) };
+      if (isRequired) required.push(choiceKey);
+      readers.push((content) => {
+        const text = typeof content[choiceKey] === "string" ? (content[choiceKey] as string).trim() : "";
+        return { id, answer: text.length > 0 ? text : isRequired ? undefined : "", required: isRequired };
+      });
+      continue;
+    }
+    const values = new Set(choices.map((choice) => choice.value));
+    const oneOf = choices.map((choice) => ({ const: choice.value, title: choice.title, ...(choice.description === undefined ? {} : { description: choice.description }) }));
+    const minimum = multi ? Math.max(1, question.minSelections ?? 1) : 1;
+    if (multi) {
+      properties[choiceKey] = {
+        type: "array",
+        title,
+        items: { anyOf: oneOf },
+        ...(!custom && isRequired ? { minItems: minimum } : {}),
+      };
+    } else {
+      properties[choiceKey] = { type: "string", title, oneOf };
+    }
+    // Without a typed alternative, the choice itself must be made.
+    if (!custom && isRequired) required.push(choiceKey);
+    if (custom) {
+      properties[otherKey] = {
+        type: "string",
+        title: choices.length > 0 ? "Or type your own answer" : title,
+        ...(initial === undefined ? {} : { default: initial }),
+      };
+    }
+    readers.push((content) => {
+      const typed = custom && typeof content[otherKey] === "string" ? (content[otherKey] as string).trim() : "";
+      if (typed.length > 0) return { id, answer: typed, required: isRequired };
+      const raw = content[choiceKey];
+      if (multi) {
+        const picked = Array.isArray(raw) ? [...new Set(raw.filter((value): value is string => typeof value === "string" && values.has(value)))] : [];
+        if (picked.length >= minimum) return { id, answer: picked, required: isRequired };
+        // None checked is fine when optional; some but too few never is.
+        if (picked.length === 0 && !isRequired) return { id, answer: [], required: false };
+        return { id, answer: undefined, required: true };
+      }
+      return { id, answer: typeof raw === "string" && values.has(raw) ? raw : undefined, required: isRequired };
+    });
+  }
+  const first = questions[0]!;
+  const header = first.header?.trim();
+  return {
+    message: questions.length === 1 ? (header !== undefined && header.length > 0 && header !== questionText(first) ? header : "The agent has a question") : `The agent has ${questions.length} questions`,
+    requestedSchema: { type: "object", properties, ...(required.length > 0 ? { required } : {}) },
+    answers: (content) => {
+      const answers: Record<string, string | string[]> = {};
+      for (const read of readers) {
+        const { id, answer, required: needed } = read(content);
+        if (answer === undefined) {
+          if (needed) return undefined;
+          continue;
+        }
+        answers[id] = answer;
+      }
+      return answers;
+    },
+  };
 }
 
 const DECISION_KIND: Record<string, acp.PermissionOptionKind> = {
