@@ -10,6 +10,9 @@ import {
   filePathFromUrl,
   mentionLabel,
   promptFromBlocks,
+  imagesFromBlocks,
+  PromptImageError,
+  MAX_IMAGE_BYTES,
   describeToolItem,
   planFromArtifact,
   planFromTurnItem,
@@ -327,4 +330,29 @@ test("questionForm follows T3 on optional multi-selects and strict minimum count
   assert.ok(optionalMinimum);
   assert.equal(optionalMinimum.answers({ q0: ["A"] }), undefined, "too few checked");
   assert.deepEqual(optionalMinimum.answers({ q0: [] }), { tags: [] });
+});
+
+test("images become T3 uploads, named after their file or paste, with sizes checked", () => {
+  const data = Buffer.from("fake jpeg bytes").toString("base64");
+  const blocks = [
+    { type: "text" as const, text: "compare " },
+    { type: "image" as const, data, mimeType: "image/JPG", uri: "file:///Users/me/shots/before.jpg" },
+    { type: "resource" as const, resource: { uri: "file:///Users/me/shots/after", mimeType: "image/webp", blob: data } },
+    { type: "resource" as const, resource: { uri: "file:///Users/me/notes.bin", mimeType: "application/octet-stream", blob: data } },
+  ];
+  assert.deepEqual(
+    imagesFromBlocks(blocks).map(({ name, mimeType, sizeBytes }) => ({ name, mimeType, sizeBytes })),
+    [
+      { name: "before.jpg", mimeType: "image/jpeg", sizeBytes: 15 },
+      { name: "after.webp", mimeType: "image/webp", sizeBytes: 15 },
+    ],
+  );
+  // A mentioned image file also names its path in the text, so the agent can open it.
+  assert.equal(promptFromBlocks(blocks), "compare `/Users/me/shots/before.jpg``/Users/me/shots/after``/Users/me/notes.bin`");
+  assert.equal(promptFromBlocks([{ type: "image", data, mimeType: "image/png" }]), "");
+
+  const big = Buffer.alloc(MAX_IMAGE_BYTES + 1).toString("base64");
+  assert.throws(() => imagesFromBlocks([{ type: "image", data: big, mimeType: "image/png" }]), (error) => error instanceof PromptImageError && /10 MB/.test(error.message));
+  assert.throws(() => imagesFromBlocks([{ type: "image", data, mimeType: "image/svg+xml" }]), PromptImageError);
+  assert.throws(() => imagesFromBlocks([{ type: "image", data, mimeType: "toString" }]), PromptImageError);
 });

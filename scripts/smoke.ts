@@ -5,6 +5,7 @@
  * Usage: npm run smoke
  */
 import { spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -15,6 +16,8 @@ import { T3Client } from "../src/t3/client.js";
 
 const cwd = process.env.T3_ACP_ADAPTER_SMOKE_CWD ?? process.cwd();
 const mention = process.env.T3_ACP_ADAPTER_SMOKE_MENTION;
+/** A PNG to paste into the prompt, as an editor sends a pasted image. */
+const image = process.env.T3_ACP_ADAPTER_SMOKE_IMAGE;
 const prompt = process.env.T3_ACP_ADAPTER_SMOKE_PROMPT ?? "Reply with just the word pong. Do not use any tools.";
 
 function write(line: string): void {
@@ -78,7 +81,7 @@ async function main(): Promise<void> {
   app.onNotification(acp.methods.client.session.update, (context) => {
     const update = context.params.update;
     if (replayed !== undefined) {
-      replayed.push(update.sessionUpdate);
+      replayed.push(update.sessionUpdate === "user_message_chunk" && update.content.type === "image" ? "user_image" : update.sessionUpdate);
       return;
     }
     switch (update.sessionUpdate) {
@@ -146,6 +149,9 @@ async function main(): Promise<void> {
           ...(mention === undefined
             ? []
             : [{ type: "resource_link" as const, uri: pathToFileURL(mention).href, name: path.basename(mention) }]),
+          ...(image === undefined
+            ? []
+            : [{ type: "image" as const, data: readFileSync(image).toString("base64"), mimeType: "image/png", uri: "zed:///agent/pasted-image?name=Image" }]),
         ],
       });
       write(`stopReason: ${result.stopReason} after ${Date.now() - started} ms`);
@@ -163,6 +169,7 @@ async function main(): Promise<void> {
       if (!replayed.includes("user_message_chunk") || !replayed.includes("agent_message_chunk")) {
         throw new Error("session/load did not replay the prompt and reply");
       }
+      if (image !== undefined && !replayed.includes("user_image")) throw new Error("session/load did not replay the pasted image");
     });
   } catch (error) {
     failure = error;

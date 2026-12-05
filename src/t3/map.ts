@@ -10,6 +10,8 @@ export interface T3TurnItem {
   readonly title?: string | null;
   readonly runId?: string | null;
   readonly text?: string;
+  /** On user messages: their attachments, without the bytes. */
+  readonly attachments?: ReadonlyArray<unknown>;
   readonly streaming?: boolean;
   readonly input?: unknown;
   readonly output?: unknown;
@@ -764,10 +766,90 @@ export function promptFromBlocks(blocks: ReadonlyArray<acp.ContentBlock>, readDi
         }
         break;
       }
+      case "image":
+        // The image itself goes as an attachment; a file's path also helps the agent find it.
+        if (block.uri !== undefined && block.uri !== null && parseUrl(block.uri)?.protocol === "file:") text += mentionLabel(block.uri);
+        break;
       default:
-        // Images and audio aren't advertised, so editors shouldn't send them.
+        // Audio isn't advertised, so editors shouldn't send it.
         break;
     }
   }
   return text;
+}
+
+/** Image types T3's providers accept; T3 also caps each image at 10 MiB and a message's images at 80 MiB. */
+const T3_IMAGE_TYPES: Readonly<Record<string, string>> = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/jpg": "jpg",
+  "image/gif": "gif",
+  "image/webp": "webp",
+};
+export const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+export const MAX_TOTAL_IMAGE_BYTES = 80 * 1024 * 1024;
+
+/** An image as T3's `assets.persistChatAttachments` takes it. */
+export interface ImageUpload {
+  readonly type: "image";
+  readonly name: string;
+  readonly mimeType: string;
+  readonly sizeBytes: number;
+  readonly dataUrl: string;
+}
+
+/** An image in the prompt that T3 can't take; its message is meant for the user. */
+export class PromptImageError extends Error {}
+
+function imageName(uri: string | null | undefined, index: number, extension: string): string {
+  const url = uri === undefined || uri === null ? undefined : parseUrl(uri);
+  let name: string | undefined;
+  if (url?.protocol === "file:") name = path.basename(filePathFromUrl(url).replaceAll("\\", "/"));
+  else if (url !== undefined) name = url.searchParams.get("name") ?? undefined;
+  name = name?.trim();
+  if (name === undefined || name.length === 0) name = `image-${index}`;
+  if (!/\.[A-Za-z0-9]+$/.test(name)) name = `${name}.${extension}`;
+  return name.length > 255 ? `${name.slice(0, 250 - extension.length)}.${extension}` : name;
+}
+
+/**
+ * The prompt's images, ready to upload to T3: pasted or mentioned images, and embedded image
+ * resources. Throws PromptImageError for a type or size T3 refuses, so the user hears why.
+ */
+export function imagesFromBlocks(blocks: ReadonlyArray<acp.ContentBlock>): ImageUpload[] {
+  const images: ImageUpload[] = [];
+  let total = 0;
+  for (const block of blocks) {
+    let data: string;
+    let mimeType: string;
+    let uri: string | null | undefined;
+    if (block.type === "image") {
+      ({ data, mimeType, uri } = block);
+    } else if (block.type === "resource" && "blob" in block.resource && typeof block.resource.mimeType === "string" && /^image\//i.test(block.resource.mimeType)) {
+      ({ blob: data, mimeType, uri } = block.resource);
+    } else {
+      continue;
+    }
+    const type = mimeType.split(";")[0]!.trim().toLowerCase();
+    const extension = Object.hasOwn(T3_IMAGE_TYPES, type) ? T3_IMAGE_TYPES[type] : undefined;
+    const name = imageName(uri, images.length + 1, extension ?? "img");
+    if (extension === undefined) {
+      throw new PromptImageError(`T3 can't take ${name} (${mimeType}): it accepts PNG, JPEG, GIF and WebP images.`);
+    }
+    const bytes = Buffer.from(data, "base64");
+    if (bytes.byteLength === 0) throw new PromptImageError(`${name} is empty.`);
+    if (bytes.byteLength > MAX_IMAGE_BYTES) {
+      throw new PromptImageError(`${name} is ${megabytes(bytes.byteLength)}; T3 takes images up to 10 MB.`);
+    }
+    total += bytes.byteLength;
+    if (total > MAX_TOTAL_IMAGE_BYTES) throw new PromptImageError("The images total more than 80 MB, T3's limit per message. Send fewer or smaller ones.");
+    const normalized = type === "image/jpg" ? "image/jpeg" : type;
+    // Re-encoded so T3's strict base64 check sees canonical data whose size matches sizeBytes.
+    images.push({ type: "image", name, mimeType: normalized, sizeBytes: bytes.byteLength, dataUrl: `data:${normalized};base64,${bytes.toString("base64")}` });
+  }
+  return images;
+}
+
+function megabytes(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }

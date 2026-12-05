@@ -7,6 +7,7 @@ import { test } from "node:test";
 import * as acp from "@agentclientprotocol/sdk";
 
 import { T3AcpAgent, type T3Api } from "../src/agent.js";
+import type { ImageUpload } from "../src/t3/map.js";
 import type { RpcStream } from "../src/t3/socket.js";
 
 const THREAD = "thread-1";
@@ -22,7 +23,11 @@ interface Subscription {
 class FakeT3 {
   readonly workspace = mkdtempSync(path.join(os.tmpdir(), "t3-acp-agent-test-"));
   readonly subscriptions: Subscription[] = [];
-  readonly dispatched: Array<{ messageId: string; queue: boolean; text: string }> = [];
+  /** Stored image bytes (base64) by attachment id, and the fetches the adapter made. */
+  readonly images = new Map<string, string>();
+  readonly imageFetches: string[] = [];
+  imageGate: Promise<void> = Promise.resolve();
+  readonly dispatched: Array<{ messageId: string; queue: boolean; text: string; images?: ReadonlyArray<ImageUpload> }> = [];
   readonly responses: Array<{ requestId: string; decision: string }> = [];
   readonly questionAnswers: Array<{ requestId: string; answers: Record<string, string | string[]> }> = [];
   readonly cancelledQueued: string[] = [];
@@ -131,7 +136,7 @@ class FakeT3 {
           },
         };
       },
-      dispatchMessage: async (_threadId: string, text: string, options: { messageId: string; queue: boolean }) => {
+      dispatchMessage: async (_threadId: string, text: string, options: { messageId: string; queue: boolean; images?: ReadonlyArray<ImageUpload> }) => {
         this.dispatched.push({ ...options, text });
         queueMicrotask(() => this.onDispatch(options.messageId, options.queue));
       },
@@ -152,6 +157,19 @@ class FakeT3 {
       },
       answerUserInput: async (_threadId: string, requestId: string, answers: Record<string, string | string[]>) => {
         this.questionAnswers.push({ requestId, answers });
+      },
+      attachmentImage: async (attachmentId: string, mimeType?: string, signal?: AbortSignal) => {
+        this.imageFetches.push(attachmentId);
+        await Promise.race([
+          this.imageGate,
+          new Promise<void>((resolve) => {
+            if (signal?.aborted) resolve();
+            signal?.addEventListener("abort", () => resolve(), { once: true });
+          }),
+        ]);
+        if (signal?.aborted) throw new Error("image fetch stopped");
+        const data = this.images.get(attachmentId);
+        return data === undefined ? undefined : { type: "image" as const, data, mimeType: mimeType ?? "image/png" };
       },
       turnItem: async (_threadId: string, itemId: string) => {
         this.turnItemCalls += 1;
@@ -2479,4 +2497,136 @@ test("the question keeps the card it shares with the tool that asked it", async 
     },
     { forms: true },
   );
+});
+
+test("pasted images are advertised and sent to T3 with the prompt", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context) => {
+    const sessionId = await newSession(context, fake);
+    fake.onDispatch = (id) => fake.emit({ type: "run.created", payload: { id: "run-img", userMessageId: id, status: "completed" } });
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString("base64");
+    await context.request(acp.methods.agent.session.prompt, {
+      sessionId,
+      prompt: [
+        { type: "text", text: "What's this?" },
+        { type: "image", data: png, mimeType: "image/png", uri: "zed:///agent/pasted-image?name=Image" },
+      ],
+    });
+    assert.equal(fake.dispatched[0]?.text, "What's this?");
+    assert.deepEqual(fake.dispatched[0]?.images, [
+      { type: "image", name: "Image.png", mimeType: "image/png", sizeBytes: 4, dataUrl: `data:image/png;base64,${png}` },
+    ]);
+
+    // An image alone is a valid prompt.
+    fake.onDispatch = (id) => fake.emit({ type: "run.created", payload: { id: "run-img-2", userMessageId: id, status: "completed" } });
+    await context.request(acp.methods.agent.session.prompt, { sessionId, prompt: [{ type: "image", data: png, mimeType: "image/png" }] });
+    assert.equal(fake.dispatched[1]?.text, "");
+    assert.equal(fake.dispatched[1]?.images?.[0]?.name, "image-1.png");
+
+    // A type T3 refuses is reported before anything is sent.
+    await assert.rejects(
+      context.request(acp.methods.agent.session.prompt, { sessionId, prompt: [{ type: "image", data: png, mimeType: "image/tiff", uri: "file:///p/scan.tiff" }] }),
+      /scan\.tiff \(image\/tiff\).*PNG, JPEG, GIF and WebP/,
+    );
+    assert.equal(fake.dispatched.length, 2);
+  });
+});
+
+test("the agent tells the editor it accepts images", async () => {
+  const agent = new T3AcpAgent({ ignoreReplayedChoicesMs: 0 }, new FakeT3().api());
+  const app = acp.client({ name: "test-editor" });
+  try {
+    await app.connectWith(agent.app(), async (context) => {
+      const result = await context.request(acp.methods.agent.initialize, { protocolVersion: 1, clientCapabilities: {} });
+      assert.equal(result.agentCapabilities?.promptCapabilities?.image, true);
+    });
+  } finally {
+    agent.close();
+  }
+});
+
+test("images in messages sent from T3 show in the editor after their text, in order", async () => {
+  const fake = new FakeT3();
+  fake.images.set("att-1", "AAAA");
+  let release!: () => void;
+  fake.imageGate = new Promise((resolve) => {
+    release = resolve;
+  });
+  await withAgent(fake, async (context, editor) => {
+    const sessionId = await newSession(context, fake);
+    await startThread(context, fake, sessionId);
+    const before = editor.updates.length;
+    const attachments = [
+      { type: "image", id: "att-1", name: "shot.png", mimeType: "image/png", sizeBytes: 3 },
+      { type: "image", id: "att-gone", name: "old.png", mimeType: "image/png", sizeBytes: 3 },
+      { type: "file", id: "att-file", name: "notes.txt", mimeType: "text/plain", sizeBytes: 3 },
+    ];
+    fake.item("run-9", { id: "user-9", type: "user_message", messageId: "from-phone", text: "look", attachments });
+    fake.item("run-9", { id: "reply-9", type: "assistant_message", text: "Nice." });
+    // The same message seen again doesn't send its images twice.
+    fake.item("run-9", { id: "user-9", type: "user_message", messageId: "from-phone", text: "look", attachments });
+    await waitFor(() => fake.imageFetches.length === 2);
+    release();
+    await waitFor(() => editor.updates.length >= before + 4);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const mirrored = editor.updates.slice(before).map((update) => {
+      const chunk = update as { sessionUpdate: string; content?: { type: string; text?: string; data?: string } };
+      return `${chunk.sessionUpdate}:${chunk.content?.type}:${chunk.content?.text ?? chunk.content?.data ?? ""}`;
+    });
+    assert.deepEqual(mirrored, [
+      "user_message_chunk:text:look",
+      "user_message_chunk:image:AAAA",
+      "user_message_chunk:text:\n[Image: old.png]",
+      "agent_message_chunk:text:Nice.",
+    ]);
+    assert.deepEqual(fake.imageFetches, ["att-1", "att-gone"]);
+  });
+});
+
+test("an image-only message from T3 still shows its image", async () => {
+  const fake = new FakeT3();
+  fake.images.set("att-1", "AAAA");
+  await withAgent(fake, async (context, editor) => {
+    const sessionId = await newSession(context, fake);
+    await startThread(context, fake, sessionId);
+    const before = editor.updates.length;
+    fake.item("run-9", { id: "user-9", type: "user_message", messageId: "from-phone", attachments: [{ type: "image", id: "att-1", name: "", mimeType: null }] });
+    await waitFor(() => editor.updates.length >= before + 1);
+    const update = editor.updates[before] as { sessionUpdate: string; content: { type: string; mimeType?: string } };
+    assert.equal(update.sessionUpdate, "user_message_chunk");
+    assert.equal(update.content.type, "image");
+    assert.equal(update.content.mimeType, "image/png", "a missing type isn't passed on as null");
+  });
+});
+
+test("images in history absorbed by session/resume aren't sent again by later updates", async () => {
+  const fake = new FakeT3();
+  fake.images.set("att-1", "AAAA");
+  fake.shellThreads = [shellThread("t-2")];
+  fake.runs = [{ id: "run-live", status: "running" }];
+  const user = { id: "u-1", type: "user_message", runId: "run-live", ordinal: 1, status: "completed", text: "look", attachments: [{ type: "image", id: "att-1", name: "a.png", mimeType: "image/png" }] };
+  fake.turnItems = [user];
+  await withAgent(fake, async (context, editor) => {
+    await context.request(acp.methods.agent.session.resume, { sessionId: "t-2", cwd: fake.workspace });
+    fake.item("run-live", user);
+    fake.item("run-live", { id: "a-1", type: "assistant_message", status: "running", text: "Seen." });
+    await waitFor(() => editor.updates.length === 1);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(editor.updates.map((update) => update.sessionUpdate), ["agent_message_chunk"]);
+    assert.deepEqual(fake.imageFetches, []);
+  });
+});
+
+test("closing a session while its history's images load ends the load at once", async () => {
+  const fake = new FakeT3();
+  fake.shellThreads = [shellThread("t-1")];
+  fake.runs = [{ id: "run-a", status: "completed" }];
+  fake.turnItems = [{ id: "u-1", type: "user_message", runId: "run-a", ordinal: 1, status: "completed", text: "look", attachments: [{ type: "image", id: "att-1", name: "a.png", mimeType: "image/png" }] }];
+  fake.imageGate = new Promise(() => {});
+  await withAgent(fake, async (context) => {
+    const loading = context.request(acp.methods.agent.session.load, { sessionId: "t-1", cwd: fake.workspace, mcpServers: [] });
+    await waitFor(() => fake.imageFetches.length === 1);
+    await context.request(acp.methods.agent.session.close, { sessionId: "t-1" });
+    await assert.rejects(loading, /closed or reopened/);
+  });
 });

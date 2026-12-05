@@ -66,6 +66,8 @@ Each editor session is a T3 thread with the same id. The editor's history lists 
 
 Questions the agent asks (such as Claude's AskUserQuestion) appear on a card and, in editors that show ACP forms (Zed and Lathe), as a form you can answer right there; the answer goes back to the T3 thread. T3 doesn't let a live question be skipped, so declining the form leaves it open in T3: answer it there or stop the turn. Proposed plans show as a card, and requests only T3 can handle (secrets, linking another machine, feedback reports) show as cards that point you to T3.
 
+Images pasted or @-mentioned in the editor go to T3 as message attachments (PNG, JPEG, GIF and WebP, up to 10 MB each, as in T3's own app), and images attached in T3 show in the editor's copy of the message, including when a thread is reopened.
+
 Subagents and delegated tasks show as ACP subagents in editors that support them (Zed and Lathe): a card in the parent thread that opens the subagent's own T3 thread, streaming live, with its approval prompts and a Stop button for Claude subagents and T3 delegated tasks. Reopening a thread replays its subagents too. A finished subagent's thread stops being watched until it runs again. Editors without subagent support, and tasks running on another machine, get a plain card with the task's result.
 
 ## Development

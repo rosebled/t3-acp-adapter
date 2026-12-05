@@ -4,6 +4,7 @@ import path from "node:path";
 
 import { debug, describeError, info } from "../log.js";
 import type { ServerAuth } from "./auth.js";
+import type { ImageUpload } from "./map.js";
 import type { T3Provider } from "./models.js";
 import { T3RpcSocket, type RpcStream } from "./socket.js";
 
@@ -194,14 +195,31 @@ export class T3Client {
     return threadId;
   }
 
-  async dispatchMessage(threadId: string, text: string, options: { messageId: string; queue: boolean }): Promise<void> {
+  /** Sends a message; its images are uploaded to T3 first, then attached by the ids T3 gives them. */
+  async dispatchMessage(
+    threadId: string,
+    text: string,
+    options: { messageId: string; queue: boolean; images?: ReadonlyArray<ImageUpload> },
+  ): Promise<void> {
+    let attachments: unknown[] = [];
+    if (options.images !== undefined && options.images.length > 0) {
+      const result = await this.rpc<{ attachments?: unknown }>("assets.persistChatAttachments", {
+        threadId,
+        messageId: options.messageId,
+        attachments: options.images,
+      });
+      if (!Array.isArray(result.attachments) || result.attachments.length !== options.images.length) {
+        throw new Error("T3 didn't store the prompt's images.");
+      }
+      attachments = result.attachments;
+    }
     await this.dispatch({
       type: "message.dispatch",
       commandId: randomUUID(),
       threadId,
       messageId: options.messageId,
       text,
-      attachments: [],
+      attachments,
       createdBy: "user",
       creationSource: "web",
       dispatchMode: { type: options.queue ? "queue_after_active" : "start_immediately" },
@@ -265,6 +283,36 @@ export class T3Client {
   async turnItem(threadId: string, itemId: string): Promise<unknown> {
     const result = await this.rpc<{ item?: unknown }>("orchestration.getTurnItem", { threadId, itemId });
     return result?.item ?? undefined;
+  }
+
+  /**
+   * An image attached to a message, as ACP image content; undefined when T3 no longer has it.
+   * The whole lookup gives up after 15 seconds, or when `signal` aborts.
+   */
+  async attachmentImage(
+    attachmentId: string,
+    mimeType?: string,
+    signal?: AbortSignal,
+  ): Promise<{ type: "image"; data: string; mimeType: string } | undefined> {
+    const deadline = AbortSignal.any([AbortSignal.timeout(15_000), ...(signal === undefined ? [] : [signal])]);
+    const aborted = new Promise<never>((_, reject) => {
+      const fail = () => reject(new Error("image fetch stopped"));
+      if (deadline.aborted) fail();
+      else deadline.addEventListener("abort", fail, { once: true });
+    });
+    aborted.catch(() => {});
+    const { relativeUrl } = await Promise.race([
+      this.rpc<{ relativeUrl: string }>("assets.createUrl", {
+        resource: { _tag: "attachment", attachmentId, disposition: "inline", ...(mimeType === undefined ? {} : { mimeType }) },
+      }),
+      aborted,
+    ]);
+    // The URL is signed, so it needs no credentials.
+    const response = await fetch(new URL(relativeUrl, this.auth.serverUrl), { signal: deadline });
+    if (!response.ok) return undefined;
+    const type = (response.headers.get("content-type") ?? mimeType ?? "").split(";")[0]!.trim().toLowerCase();
+    if (!type.startsWith("image/")) return undefined;
+    return { type: "image", data: Buffer.from(await response.arrayBuffer()).toString("base64"), mimeType: type };
   }
 
   async archiveThread(threadId: string): Promise<void> {

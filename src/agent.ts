@@ -28,6 +28,9 @@ import {
   planFromArtifact,
   planFromTurnItem,
   promptFromBlocks,
+  imagesFromBlocks,
+  PromptImageError,
+  type ImageUpload,
   type T3TurnItem,
   type ToolCallDescriptor,
 } from "./t3/map.js";
@@ -64,6 +67,7 @@ export type T3Api = Pick<
   | "respondToRuntimeRequest"
   | "answerUserInput"
   | "turnItem"
+  | "attachmentImage"
   | "close"
 >;
 
@@ -228,6 +232,10 @@ interface SessionState {
   /** Runs and messages the editor started; never mirrored back. */
   readonly ownRunIds: Set<string>;
   readonly ownMessageIds: Set<string>;
+  /** User messages whose images were already sent to the editor, or absorbed without sending. */
+  readonly imagesSent: Set<string>;
+  /** Aborted when the session closes, ending its image fetches. */
+  readonly closing: AbortController;
   /** Tool calls keyed by the provider's native item, so an approval reuses its command's card. */
   readonly nativeToolCalls: Map<string, string>;
   readonly nativeToolItemsSeen: Set<string>;
@@ -291,6 +299,8 @@ function createSessionState(
     runs: new Map(),
     ownRunIds: new Set(),
     ownMessageIds: new Set(),
+    imagesSent: new Set(),
+    closing: new AbortController(),
     nativeToolCalls: new Map(),
     nativeToolItemsSeen: new Set(),
     questionItems: new Set(),
@@ -481,7 +491,7 @@ export class T3AcpAgent {
       protocolVersion: 1,
       agentCapabilities: {
         loadSession: true,
-        promptCapabilities: { image: false, audio: false, embeddedContext: true },
+        promptCapabilities: { image: true, audio: false, embeddedContext: true },
         sessionCapabilities: { list: {}, resume: {}, close: {} },
       },
       agentInfo: { name: "t3-acp-adapter", version: "0.1.0" },
@@ -714,6 +724,7 @@ export class T3AcpAgent {
   private closeSessionState(session: SessionState, reason = "The session was closed."): void {
     if (this.sessions.get(session.sessionId) === session) this.sessions.delete(session.sessionId);
     session.closed = true;
+    session.closing.abort();
     session.stream?.interrupt();
     session.stream = undefined;
     this.withdrawApprovals(session);
@@ -1026,7 +1037,14 @@ export class T3AcpAgent {
       throw new acp.RequestError(-32603, "A T3 run is already active in this session.");
     }
     const text = promptFromBlocks(params.prompt, readSavedFile);
-    if (text.trim().length === 0) {
+    let images: ImageUpload[];
+    try {
+      images = imagesFromBlocks(params.prompt);
+    } catch (error) {
+      if (error instanceof PromptImageError) throw new acp.RequestError(-32602, error.message);
+      throw error;
+    }
+    if (text.trim().length === 0 && images.length === 0) {
       throw new acp.RequestError(-32602, "The prompt contains no text.");
     }
 
@@ -1057,7 +1075,7 @@ export class T3AcpAgent {
         }
         // Set before awaiting, so a cancel during the dispatch call arms the stop fallback.
         active.dispatched = true;
-        await this.client.dispatchMessage(threadOf(session), text, { messageId: active.messageId, queue });
+        await this.client.dispatchMessage(threadOf(session), text, { messageId: active.messageId, queue, images });
         debug(`dispatched ${active.messageId} (${queue ? "queued" : "starting"})`);
       }
       const outcome = await active.outcomePromise;
@@ -1424,10 +1442,9 @@ export class T3AcpAgent {
 
   private mirrorUserMessage(session: SessionState, mirror: TurnView, item: T3TurnItem & { messageId?: unknown }): void {
     if (typeof item.messageId === "string" && session.ownMessageIds.has(item.messageId)) return;
-    if (typeof item.text !== "string") return;
     const link = session.subagent;
     if (link !== undefined && typeof item.id === "string" && (link.promptMessageId === undefined || link.promptMessageId === item.id)) {
-      this.mirrorTaskPrompt(session, link, item.id, item.text);
+      if (typeof item.text === "string") this.mirrorTaskPrompt(session, link, item.id, item.text);
       return;
     }
     const key = `user:${item.id ?? "message"}`;
@@ -1436,12 +1453,54 @@ export class T3AcpAgent {
       tracker = new DeltaTracker();
       mirror.deltas.set(key, tracker);
     }
-    const delta = tracker.update(item.text);
-    if (delta.length === 0) return;
-    this.notifyUpdate(session, {
-      sessionUpdate: "user_message_chunk",
-      content: { type: "text", text: delta },
-      ...(typeof item.id === "string" ? { messageId: item.id } : {}),
+    const delta = tracker.update(typeof item.text === "string" ? item.text : "");
+    if (delta.length > 0) {
+      this.notifyUpdate(session, {
+        sessionUpdate: "user_message_chunk",
+        content: { type: "text", text: delta },
+        ...(typeof item.id === "string" ? { messageId: item.id } : {}),
+      });
+    }
+    this.mirrorUserImages(session, item);
+  }
+
+  /** Shows a message's images after its text, fetched from T3; one T3 can't serve becomes a note. */
+  private mirrorUserImages(session: SessionState, item: T3TurnItem): void {
+    if (typeof item.id !== "string" || session.imagesSent.has(item.id) || session.closed) return;
+    const images = (Array.isArray(item.attachments) ? item.attachments : []).flatMap((attachment: unknown) => {
+      if (!isObject(attachment) || attachment.type !== "image" || typeof attachment.id !== "string") return [];
+      const name = typeof attachment.name === "string" && attachment.name.trim() !== "" ? attachment.name : "image";
+      const mimeType = typeof attachment.mimeType === "string" ? attachment.mimeType : undefined;
+      return [{ id: attachment.id, name, mimeType }];
+    });
+    if (images.length === 0) return;
+    // History absorbed without replay (session/resume) counts as sent, so later updates don't repeat it.
+    session.imagesSent.add(item.id);
+    if (session.muted) return;
+    const messageId = item.id;
+    const signal = session.closing.signal;
+    // Fetched now, in parallel, but sent in order: later updates wait behind them. Closing the
+    // session ends the fetches, so a load or prompt waiting on the chain isn't held up.
+    const fetched = images.map((image) =>
+      this.client.attachmentImage(image.id, image.mimeType, signal).catch((error: unknown) => {
+        debug(`could not fetch image ${image.id}: ${describeError(error)}`);
+        return undefined;
+      }),
+    );
+    images.forEach((image, index) => {
+      session.notifications = session.notifications.then(async () => {
+        if (session.closed) return;
+        const content = await fetched[index];
+        if (session.closed) return;
+        const update: acp.SessionUpdate = {
+          sessionUpdate: "user_message_chunk",
+          content: content ?? { type: "text", text: `\n[Image: ${image.name}]` },
+          messageId,
+        };
+        await session.client.notify(acp.methods.client.session.update, { sessionId: session.sessionId, update }).catch((error: unknown) => {
+          warn(`could not send an ACP update: ${describeError(error)}`);
+        });
+      });
     });
   }
 
