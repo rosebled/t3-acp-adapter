@@ -34,7 +34,42 @@ export interface T3Settings {
   readonly defaultRuntimeMode?: string;
 }
 
+/** A thread as T3's sidebar lists it (the shell snapshot); only the fields the adapter reads. */
+export interface T3ThreadShell {
+  readonly id: string;
+  readonly projectId: string;
+  readonly title: string;
+  readonly modelSelection?: ModelSelection | null;
+  readonly runtimeMode?: string;
+  readonly worktreePath?: string | null;
+  readonly lineage?: {
+    readonly parentThreadId?: string | null;
+    readonly relationshipToParent?: string | null;
+    readonly sideChat?: boolean;
+    readonly workflowStep?: boolean;
+  } | null;
+  readonly latestUserMessageAt?: string | null;
+  readonly updatedAt?: string;
+  readonly archivedAt?: string | null;
+  readonly deletedAt?: string | null;
+}
+
+export interface T3Shell {
+  readonly projects: T3Project[];
+  /** Live and archived threads; check `archivedAt` and `deletedAt`. */
+  readonly threads: T3ThreadShell[];
+}
+
+/** Subagents, side chats and workflow steps live inside another thread in T3, never in thread lists. */
+export function isListedThread(thread: T3ThreadShell): boolean {
+  const lineage = thread.lineage;
+  if (lineage == null) return true;
+  return lineage.relationshipToParent !== "subagent" && lineage.sideChat !== true && lineage.workflowStep !== true;
+}
+
 export interface ThreadCreateInput {
+  /** The id to create the thread with; random when absent. */
+  readonly threadId?: string;
   readonly projectId: string;
   readonly title: string;
   readonly modelSelection: ModelSelection;
@@ -139,7 +174,7 @@ export class T3Client {
   }
 
   async createThread(input: ThreadCreateInput): Promise<string> {
-    const threadId = randomUUID();
+    const threadId = input.threadId ?? randomUUID();
     const commandId = randomUUID();
     await this.dispatch({
       type: "thread.create",
@@ -251,6 +286,11 @@ export class T3Client {
   }
 
   private async projectsFromShell(): Promise<T3Project[]> {
+    return (await this.shell()).projects;
+  }
+
+  /** Projects and threads from one shell snapshot, the list T3's own sidebar starts from. */
+  async shell(): Promise<T3Shell> {
     const values: unknown[] = [];
     let snapshotResolve: (() => void) | undefined;
     const snapshotArrived = new Promise<void>((resolve) => {
@@ -274,10 +314,16 @@ export class T3Client {
     clearTimeout(timer);
     stream.interrupt();
     const snapshot = values.find((item) => (item as { kind?: unknown }).kind === "snapshot") as
-      | { snapshot?: { projects?: unknown } }
+      | { snapshot?: { projects?: unknown; threads?: unknown; archivedThreads?: unknown } }
       | undefined;
-    const projects = snapshot?.snapshot?.projects;
-    return Array.isArray(projects) ? (projects as T3Project[]) : [];
+    if (snapshot?.snapshot === undefined) throw new Error("T3 did not send its thread list.");
+    const { projects, threads, archivedThreads } = snapshot.snapshot;
+    const isThread = (value: unknown): value is T3ThreadShell =>
+      typeof value === "object" && value !== null && typeof (value as { id?: unknown }).id === "string" && typeof (value as { projectId?: unknown }).projectId === "string";
+    return {
+      projects: Array.isArray(projects) ? (projects as T3Project[]) : [],
+      threads: [...(Array.isArray(threads) ? threads : []), ...(Array.isArray(archivedThreads) ? archivedThreads : [])].filter(isThread),
+    };
   }
 
   async settings(): Promise<T3Settings> {

@@ -72,9 +72,15 @@ async function main(): Promise<void> {
   const app = acp.client({ name: "t3-acp-adapter-smoke" });
   const chunks: string[] = [];
   const tools = new Map<string, string>();
+  /** Updates the adapter sends while replaying the session's history (session/load). */
+  let replayed: string[] | undefined;
 
   app.onNotification(acp.methods.client.session.update, (context) => {
     const update = context.params.update;
+    if (replayed !== undefined) {
+      replayed.push(update.sessionUpdate);
+      return;
+    }
     switch (update.sessionUpdate) {
       case "agent_message_chunk": {
         if (update.content.type === "text") {
@@ -143,6 +149,20 @@ async function main(): Promise<void> {
         ],
       });
       write(`stopReason: ${result.stopReason} after ${Date.now() - started} ms`);
+
+      const listed = await context.request(acp.methods.agent.session.list, { cwd });
+      const found = listed.sessions.find((candidate) => candidate.sessionId === session.sessionId);
+      write(`session/list: ${listed.sessions.length} sessions; this one ${found === undefined ? "MISSING" : `listed as ${JSON.stringify(found.title)}`}`);
+      if (found === undefined) throw new Error("the new thread is not in session/list");
+
+      await context.request(acp.methods.agent.session.close, { sessionId: session.sessionId });
+      replayed = [];
+      const loadStarted = Date.now();
+      await context.request(acp.methods.agent.session.load, { sessionId: session.sessionId, cwd, mcpServers: [] });
+      write(`session/load: replayed ${replayed.join(", ") || "nothing"} in ${Date.now() - loadStarted} ms`);
+      if (!replayed.includes("user_message_chunk") || !replayed.includes("agent_message_chunk")) {
+        throw new Error("session/load did not replay the prompt and reply");
+      }
     });
   } catch (error) {
     failure = error;

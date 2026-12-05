@@ -26,7 +26,14 @@ class FakeT3 {
   readonly cancelledQueued: string[] = [];
   runs: Array<Record<string, unknown>> = [];
   turnItems: Array<Record<string, unknown>> = [];
+  visibleTurnItems: Array<Record<string, unknown>> | undefined;
   thread: Record<string, unknown> | undefined;
+  /** Threads T3's shell snapshot lists (session/list, session/load). */
+  shellThreads: Array<Record<string, unknown>> = [];
+  readonly subscribedThreads: string[] = [];
+  shellGate: Promise<void> | undefined;
+  shellCalls = 0;
+  projectDeletedAt: string | null = null;
   readonly fullItems = new Map<string, Record<string, unknown>>();
   turnItemCalls = 0;
   createThreadGate: Promise<void> | undefined;
@@ -44,11 +51,18 @@ class FakeT3 {
   /** Runs inside a thread command before it resolves; throwing makes T3 reject the command. */
   onThreadCommand: (command: Record<string, unknown>) => void | Promise<void> = () => {};
 
+  projectList(): Array<Record<string, unknown>> {
+    return [{ id: "project-1", title: "Project", workspaceRoot: this.workspace, defaultModelSelection: this.projectDefault, deletedAt: this.projectDeletedAt }];
+  }
+
   api(): T3Api {
     return {
-      projects: async () => [
-        { id: "project-1", title: "Project", workspaceRoot: this.workspace, defaultModelSelection: this.projectDefault },
-      ],
+      projects: async () => this.projectList(),
+      shell: async () => {
+        this.shellCalls += 1;
+        await this.shellGate;
+        return { projects: this.projectList(), threads: this.shellThreads };
+      },
       config: async () => ({ settings: this.settings, providers: this.providers }),
       setThreadModel: async (threadId: string, modelSelection: unknown) => {
         const command = { type: "model", threadId, modelSelection };
@@ -65,7 +79,8 @@ class FakeT3 {
         await this.createThreadGate;
         return THREAD;
       },
-      subscribeThread: async (_threadId: string, onValues: (values: ReadonlyArray<unknown>) => void): Promise<RpcStream> => {
+      subscribeThread: async (threadId: string, onValues: (values: ReadonlyArray<unknown>) => void): Promise<RpcStream> => {
+        this.subscribedThreads.push(threadId);
         if (this.subscribeFailures > 0) {
           this.subscribeFailures -= 1;
           throw new Error("connection refused");
@@ -83,7 +98,17 @@ class FakeT3 {
           setTimeout(() => fail(new Error("subscription rejected")), 5);
         } else if (!this.holdSnapshot) {
           queueMicrotask(() =>
-            onValues([{ kind: "snapshot", projection: { runs: this.runs, turnItems: this.turnItems, ...(this.thread === undefined ? {} : { thread: this.thread }) } }]),
+            onValues([
+              {
+                kind: "snapshot",
+                projection: {
+                  runs: this.runs,
+                  turnItems: this.turnItems,
+                  ...(this.visibleTurnItems === undefined ? {} : { visibleTurnItems: this.visibleTurnItems }),
+                  ...(this.thread === undefined ? {} : { thread: this.thread }),
+                },
+              },
+            ]),
           );
         }
         return {
@@ -1270,4 +1295,321 @@ test("a pick made soon after the first prompt is applied, not taken for a replay
     },
     { ignoreReplayedChoicesMs: 60_000 },
   );
+});
+
+function shellThread(id: string, fields: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    id,
+    projectId: "project-1",
+    title: `Thread ${id}`,
+    modelSelection: { instanceId: "claudeAgent", model: "test-model" },
+    runtimeMode: "full-access",
+    lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: id },
+    latestUserMessageAt: "2026-12-01T00:00:00.000Z",
+    updatedAt: "2026-12-01T00:00:00.000Z",
+    archivedAt: null,
+    deletedAt: null,
+    ...fields,
+  };
+}
+
+test("the editor is told the adapter can list, load, resume and close sessions", async () => {
+  const fake = new FakeT3();
+  const agent = new T3AcpAgent({}, fake.api());
+  const app = acp.client({ name: "test-editor" });
+  try {
+    await app.connectWith(agent.app(), async (context) => {
+      const response = await context.request(acp.methods.agent.initialize, { protocolVersion: 1, clientCapabilities: {} });
+      assert.equal(response.agentCapabilities?.loadSession, true);
+      assert.ok(response.agentCapabilities?.sessionCapabilities?.list);
+      assert.ok(response.agentCapabilities?.sessionCapabilities?.resume);
+      assert.ok(response.agentCapabilities?.sessionCapabilities?.close);
+    });
+  } finally {
+    agent.close();
+  }
+});
+
+test("session/list shows the project's listed threads, newest first, in pages", async () => {
+  const fake = new FakeT3();
+  fake.shellThreads = [
+    shellThread("old", { latestUserMessageAt: "2026-11-01T00:00:00.000Z" }),
+    shellThread("new", { latestUserMessageAt: "2026-12-03T00:00:00.000Z" }),
+    shellThread("no-message", { latestUserMessageAt: null, updatedAt: "2026-12-02T00:00:00.000Z" }),
+    shellThread("archived", { archivedAt: "2026-12-01T00:00:00.000Z" }),
+    shellThread("deleted", { deletedAt: "2026-12-01T00:00:00.000Z" }),
+    shellThread("subagent", { lineage: { parentThreadId: "new", relationshipToParent: "subagent", rootThreadId: "new" } }),
+    shellThread("side-chat", { lineage: { parentThreadId: "new", relationshipToParent: null, rootThreadId: "new", sideChat: true } }),
+    shellThread("other-project", { projectId: "project-2" }),
+    ...Array.from({ length: 55 }, (_, index) => shellThread(`bulk-${index}`, { latestUserMessageAt: "2026-10-01T00:00:00.000Z" })),
+  ];
+  await withAgent(fake, async (context) => {
+    const first = await context.request(acp.methods.agent.session.list, { cwd: fake.workspace });
+    assert.deepEqual(
+      first.sessions.slice(0, 4).map((session) => session.sessionId),
+      ["new", "no-message", "old", "bulk-0"],
+    );
+    assert.equal(first.sessions[0]?.title, "Thread new");
+    assert.equal(first.sessions[0]?.cwd, fake.workspace);
+    assert.equal(first.sessions[0]?.updatedAt, "2026-12-03T00:00:00.000Z");
+    assert.equal(first.sessions.length, 50);
+    assert.ok(first.nextCursor);
+    const second = await context.request(acp.methods.agent.session.list, { cwd: fake.workspace, cursor: first.nextCursor });
+    assert.equal(second.sessions.length, 8);
+    assert.equal(second.nextCursor ?? undefined, undefined);
+    const ids = new Set([...first.sessions, ...second.sessions].map((session) => session.sessionId));
+    for (const hidden of ["archived", "deleted", "subagent", "side-chat", "other-project"]) assert.ok(!ids.has(hidden), hidden);
+
+    const elsewhere = await context.request(acp.methods.agent.session.list, { cwd: os.tmpdir() });
+    assert.deepEqual(elsewhere.sessions, []);
+  });
+});
+
+test("session/load replays the thread's history in order, with full edits", async () => {
+  const fake = new FakeT3();
+  fake.shellThreads = [shellThread("t-1", { title: "Fix the build", runtimeMode: "approval-required" })];
+  fake.runs = [{ id: "run-a", status: "completed" }];
+  const items = [
+    { id: "u-1", type: "user_message", runId: "run-a", ordinal: 1, status: "completed", text: "Fix the build" },
+    { id: "edit-1", type: "file_change", runId: "run-a", ordinal: 3, status: "completed", fileName: path.join(fake.workspace, "a.ts") },
+    { id: "a-1", type: "assistant_message", runId: "run-a", ordinal: 2, status: "completed", text: "Looking." },
+    { id: "a-2", type: "assistant_message", runId: "run-a", ordinal: 4, status: "completed", text: "Done." },
+  ];
+  fake.turnItems = items;
+  fake.visibleTurnItems = [items[0], items[2], items[1], items[3]].map((item, position) => ({ position, item }));
+  fake.fullItems.set("edit-1", { ...items[1], oldStr: "old", newStr: "new" });
+  await withAgent(fake, async (context, editor) => {
+    const loaded = await context.request(acp.methods.agent.session.load, { sessionId: "t-1", cwd: fake.workspace, mcpServers: [] });
+    assert.deepEqual(fake.subscribedThreads, ["t-1"]);
+    const kinds = editor.updates.map((update) => update.sessionUpdate);
+    assert.deepEqual(kinds, ["user_message_chunk", "agent_message_chunk", "tool_call", "agent_message_chunk", "tool_call_update"]);
+    const diff = (editor.updates[4] as acp.ToolCallUpdate).content?.[0];
+    assert.equal(diff?.type, "diff", "the full edit arrives before the load returns");
+    const mode = loaded.configOptions?.find((option) => option.id === "mode");
+    assert.equal(mode?.type === "select" ? mode.currentValue : undefined, "approval-required", "the thread's own mode is shown");
+
+    // A later prompt goes to the same thread, without creating one.
+    runOnDispatch(fake, "run-b", () => {
+      fake.item("run-b", { id: "a-3", type: "assistant_message", status: "completed", text: "Again." });
+      fake.emit({ type: "run.updated", payload: { id: "run-b", status: "completed" } });
+    });
+    await prompt(context, "t-1", "and again");
+    assert.equal(fake.created.length, 0);
+    assert.equal(fake.dispatched.length, 1);
+  });
+});
+
+test("a run still going when a session is resumed continues without repeating its text", async () => {
+  const fake = new FakeT3();
+  fake.shellThreads = [shellThread("t-2")];
+  fake.runs = [{ id: "run-live", status: "running" }];
+  fake.turnItems = [
+    { id: "u-1", type: "user_message", runId: "run-live", ordinal: 1, status: "completed", text: "Write a poem" },
+    { id: "a-1", type: "assistant_message", runId: "run-live", ordinal: 2, status: "running", text: "Roses are" },
+  ];
+  await withAgent(fake, async (context, editor) => {
+    await context.request(acp.methods.agent.session.resume, { sessionId: "t-2", cwd: fake.workspace });
+    assert.deepEqual(editor.updates, [], "resume sends no history");
+    fake.item("run-live", { id: "a-1", type: "assistant_message", status: "running", text: "Roses are red" });
+    await waitFor(() => editor.updates.length === 1);
+    assert.equal((editor.updates[0] as unknown as { content: { text: string } }).content.text, " red");
+  });
+});
+
+test("loading a session the editor never prompted in starts its thread with that id", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context) => {
+    const sessionId = await newSession(context, fake);
+    await context.request(acp.methods.agent.session.close, { sessionId });
+    await context.request(acp.methods.agent.session.load, { sessionId, cwd: fake.workspace, mcpServers: [] });
+    assert.equal(fake.subscriptions.length, 0, "nothing to watch until the first prompt");
+    await startThread(context, fake, sessionId);
+    assert.equal(fake.created[0]?.threadId, sessionId);
+  });
+});
+
+test("loading a deleted thread fails clearly", async () => {
+  const fake = new FakeT3();
+  fake.shellThreads = [shellThread("gone", { deletedAt: "2026-12-01T00:00:00.000Z" })];
+  await withAgent(fake, async (context) => {
+    await assert.rejects(
+      context.request(acp.methods.agent.session.load, { sessionId: "gone", cwd: fake.workspace, mcpServers: [] }),
+      /deleted/,
+    );
+  });
+});
+
+test("closing a session stops watching its thread", async () => {
+  const fake = new FakeT3();
+  fake.shellThreads = [shellThread("t-3")];
+  await withAgent(fake, async (context) => {
+    await context.request(acp.methods.agent.session.load, { sessionId: "t-3", cwd: fake.workspace, mcpServers: [] });
+    await context.request(acp.methods.agent.session.close, { sessionId: "t-3" });
+    assert.equal(fake.live.interrupted, true);
+    await assert.rejects(prompt(context, "t-3", "hello"), /Unknown session/);
+  });
+});
+
+test("T3's title for the thread reaches the editor, but not the placeholder it was created with", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context, editor) => {
+    const sessionId = await newSession(context, fake);
+    fake.thread = { id: THREAD, title: path.basename(fake.workspace) };
+    await startThread(context, fake, sessionId);
+    fake.emit({ type: "thread.metadata-updated", payload: { id: THREAD, title: path.basename(fake.workspace) } });
+    fake.emit({ type: "thread.metadata-updated", payload: { id: THREAD, title: "Fix the flaky test", updatedAt: "2026-12-04T00:00:00.000Z" } });
+    await waitFor(() => editor.updates.some((update) => update.sessionUpdate === "session_info_update"));
+    const infos = editor.updates.filter((update) => update.sessionUpdate === "session_info_update");
+    assert.deepEqual(infos, [{ sessionUpdate: "session_info_update", title: "Fix the flaky test", updatedAt: "2026-12-04T00:00:00.000Z" }]);
+  });
+});
+
+function gate(): { promise: Promise<void>; release: () => void } {
+  let release: () => void = () => {};
+  const promise = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { promise, release };
+}
+
+/** A finished thread whose one edit needs a full-item fetch. */
+function threadWithEdit(fake: FakeT3, id: string): void {
+  fake.shellThreads = [shellThread(id)];
+  fake.runs = [{ id: "run-a", status: "completed" }];
+  const edit = { id: "edit-1", type: "file_change", runId: "run-a", ordinal: 1, status: "completed", fileName: path.join(fake.workspace, "a.ts") };
+  fake.turnItems = [edit];
+  fake.fullItems.set("edit-1", { ...edit, oldStr: "old", newStr: "new" });
+}
+
+test("overlapping loads of one session leave only the newest watching", async () => {
+  const fake = new FakeT3();
+  fake.shellThreads = [shellThread("t-1")];
+  const shell = gate();
+  fake.shellGate = shell.promise;
+  await withAgent(fake, async (context) => {
+    const first = context.request(acp.methods.agent.session.load, { sessionId: "t-1", cwd: fake.workspace, mcpServers: [] });
+    const second = context.request(acp.methods.agent.session.load, { sessionId: "t-1", cwd: fake.workspace, mcpServers: [] });
+    await waitFor(() => fake.shellCalls === 2);
+    shell.release();
+    const results = await Promise.allSettled([first, second]);
+    assert.equal(results[1].status, "fulfilled");
+    assert.equal(results[0].status, "rejected", "the replaced load says so");
+    assert.equal(fake.subscriptions.filter((subscription) => !subscription.interrupted).length, 1);
+    await context.request(acp.methods.agent.session.close, { sessionId: "t-1" });
+    assert.ok(fake.subscriptions.every((subscription) => subscription.interrupted));
+  });
+});
+
+test("a session closed while its history loads sends nothing more", async () => {
+  const fake = new FakeT3();
+  threadWithEdit(fake, "t-1");
+  const fetches = gate();
+  fake.turnItemGate = fetches.promise;
+  await withAgent(fake, async (context, editor) => {
+    const loading = context.request(acp.methods.agent.session.load, { sessionId: "t-1", cwd: fake.workspace, mcpServers: [] });
+    await waitFor(() => fake.turnItemCalls === 1);
+    await context.request(acp.methods.agent.session.close, { sessionId: "t-1" });
+    const before = editor.updates.length;
+    fetches.release();
+    await assert.rejects(loading, /closed or reopened/);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(editor.updates.length, before);
+  });
+});
+
+test("a prompt sent while a session is still loading waits for its history", async () => {
+  const fake = new FakeT3();
+  threadWithEdit(fake, "t-1");
+  const fetches = gate();
+  fake.turnItemGate = fetches.promise;
+  await withAgent(fake, async (context) => {
+    const loading = context.request(acp.methods.agent.session.load, { sessionId: "t-1", cwd: fake.workspace, mcpServers: [] });
+    await waitFor(() => fake.turnItemCalls === 1);
+    runOnDispatch(fake, "run-b", () => fake.emit({ type: "run.updated", payload: { id: "run-b", status: "completed" } }));
+    const prompted = prompt(context, "t-1", "next question");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(fake.dispatched.length, 0, "not sent before the history is in");
+    fetches.release();
+    await loading;
+    await prompted;
+    assert.equal(fake.dispatched.length, 1);
+  });
+});
+
+test("resuming a thread whose settings changed in T3 sends nothing before the response", async () => {
+  const fake = new FakeT3();
+  fake.shellThreads = [shellThread("t-2", { runtimeMode: "auto" })];
+  fake.thread = { id: "t-2", modelSelection: { instanceId: "claudeAgent", model: "test-model" }, runtimeMode: "full-access" };
+  await withAgent(fake, async (context, editor) => {
+    const resumed = await context.request(acp.methods.agent.session.resume, { sessionId: "t-2", cwd: fake.workspace });
+    assert.deepEqual(editor.updates, []);
+    const mode = resumed.configOptions?.find((option) => option.id === "mode");
+    assert.equal(mode?.type === "select" ? mode.currentValue : undefined, "full-access", "the response shows the snapshot's mode");
+  });
+});
+
+test("a thread whose project was deleted cannot be loaded", async () => {
+  const fake = new FakeT3();
+  fake.shellThreads = [shellThread("t-1")];
+  fake.projectDeletedAt = "2026-12-01T00:00:00.000Z";
+  await withAgent(fake, async (context) => {
+    await assert.rejects(
+      context.request(acp.methods.agent.session.load, { sessionId: "t-1", cwd: fake.workspace, mcpServers: [] }),
+      /no longer exists/,
+    );
+  });
+});
+
+test("later pages of a listing reuse the first page's snapshot", async () => {
+  const fake = new FakeT3();
+  fake.shellThreads = Array.from({ length: 120 }, (_, index) => shellThread(`bulk-${index}`));
+  await withAgent(fake, async (context) => {
+    let cursor: string | undefined;
+    const ids: string[] = [];
+    do {
+      const page = await context.request(acp.methods.agent.session.list, cursor === undefined ? {} : { cursor });
+      ids.push(...page.sessions.map((session) => session.sessionId));
+      cursor = page.nextCursor ?? undefined;
+    } while (cursor !== undefined);
+    assert.equal(ids.length, 120);
+    assert.equal(new Set(ids).size, 120);
+    assert.equal(fake.shellCalls, 1);
+    await context.request(acp.methods.agent.session.list, {});
+    assert.equal(fake.shellCalls, 2, "a new listing reads T3 again");
+  });
+});
+
+test("a malformed list cursor is refused", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context) => {
+    await assert.rejects(context.request(acp.methods.agent.session.list, { cursor: "10abc" }), /Bad cursor/);
+  });
+});
+
+test("a menu change queued behind another is dropped once the session closes", async () => {
+  const fake = new FakeT3();
+  fake.providers = [
+    {
+      instanceId: "claudeAgent",
+      displayName: "Claude",
+      enabled: true,
+      models: [
+        { slug: "test-model", name: "Test" },
+        { slug: "other-model", name: "Other" },
+      ],
+    },
+  ];
+  await withAgent(fake, async (context) => {
+    const sessionId = await newSession(context, fake);
+    await startThread(context, fake, sessionId);
+    const slow = gate();
+    fake.onThreadCommand = () => slow.promise;
+    const first = context.request(acp.methods.agent.session.setConfigOption, { sessionId, configId: "mode", value: "auto" });
+    const second = context.request(acp.methods.agent.session.setConfigOption, { sessionId, configId: "mode", value: "approval-required" });
+    await context.request(acp.methods.agent.session.close, { sessionId });
+    slow.release();
+    await first.catch(() => undefined);
+    await assert.rejects(second, /Unknown session/);
+    assert.deepEqual(fake.threadCommands.map((command) => command.runtimeMode), ["auto"]);
+  });
 });

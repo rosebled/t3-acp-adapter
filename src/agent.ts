@@ -6,7 +6,18 @@ import * as acp from "@agentclientprotocol/sdk";
 
 import { debug, describeError, info, warn } from "./log.js";
 import { ServerAuth } from "./t3/auth.js";
-import { T3Client, canonicalPath, findProjectForCwd, isActiveRunStatus, type ModelSelection, type T3Project, type T3Settings } from "./t3/client.js";
+import {
+  T3Client,
+  canonicalPath,
+  findProjectForCwd,
+  isActiveRunStatus,
+  isListedThread,
+  type ModelSelection,
+  type T3Project,
+  type T3Settings,
+  type T3Shell,
+  type T3ThreadShell,
+} from "./t3/client.js";
 import {
   DeltaTracker,
   approvalOptions,
@@ -37,6 +48,7 @@ type RunOutcome = "completed" | "failed" | "cancelled";
 export type T3Api = Pick<
   T3Client,
   | "projects"
+  | "shell"
   | "config"
   | "setThreadModel"
   | "setThreadRuntimeMode"
@@ -137,9 +149,23 @@ function createTurnView(messageId: string, mirrored = false): TurnView {
 }
 
 interface SessionState {
+  /** Also the T3 thread's id, so the editor can reopen the session later by it. */
   readonly sessionId: string;
   /** Created on the first prompt, so a panel the user never types in leaves no empty T3 thread. */
   threadId: string | undefined;
+  /** The thread's title as last told to the editor. */
+  title: string | undefined;
+  /**
+   * What the first snapshot does with the thread's history: send it to the editor (session/load), or
+   * only take it in so later updates to the same items are not sent as new text (session/resume).
+   */
+  history: "replay" | "absorb" | undefined;
+  /** While history is absorbed, nothing reaches the editor. */
+  muted: boolean;
+  /** Views made while replaying history, whose full-item fetches the load waits for. */
+  readonly historyViews: TurnView[];
+  /** Settles once a reopened session's history is in; prompts wait for it. */
+  ready: Promise<void>;
   /** The thread being created, shared so a prompt after a cancelled one cannot create a second thread. */
   creatingThread: Promise<string> | undefined;
   readonly cwd: string;
@@ -261,6 +287,17 @@ function projectOverrides(project: T3Project, settings: T3Settings): ProjectOver
     ...stored,
   };
 }
+/** Sessions per session/list page. */
+const LIST_PAGE_SIZE = 50;
+/** How long a listing's later pages reuse the snapshot its first page read. */
+const LIST_SNAPSHOT_REUSE_MS = 30_000;
+/** Full turn items fetched at once while replaying a long thread. */
+const MAX_PARALLEL_ITEM_FETCHES = 6;
+
+function threadActivity(thread: T3ThreadShell): string {
+  return thread.latestUserMessageAt ?? thread.updatedAt ?? "";
+}
+
 const DEFAULT_RECONNECT_GRACE_MS = 30_000;
 const MAX_RETRY_DELAY_MS = 5_000;
 const MAX_MIRRORED_RUNS = 16;
@@ -271,6 +308,9 @@ export class T3AcpAgent {
   private readonly reconnectGraceMs: number;
   private readonly ignoreReplayedChoicesMs: number;
   private closed = false;
+  private runningFetches = 0;
+  private listShell: { shell: T3Shell; at: number } | undefined;
+  private readonly fetchQueue: Array<() => void> = [];
 
   constructor(private readonly options: AgentOptions = {}, client?: T3Api) {
     this.client =
@@ -286,6 +326,10 @@ export class T3AcpAgent {
     const app = acp.agent({ name: "t3-acp-adapter" });
     app.onRequest(acp.methods.agent.initialize, (context) => this.initialize(context.params));
     app.onRequest(acp.methods.agent.session.new, (context) => this.newSession(context.params, context.client));
+    app.onRequest(acp.methods.agent.session.load, (context) => this.reopenSession(context.params, context.client, "replay"));
+    app.onRequest(acp.methods.agent.session.resume, (context) => this.reopenSession(context.params, context.client, "absorb"));
+    app.onRequest(acp.methods.agent.session.list, (context) => this.listSessions(context.params));
+    app.onRequest(acp.methods.agent.session.close, (context) => this.closeSession(context.params));
     app.onRequest(acp.methods.agent.session.prompt, (context) => this.prompt(context.params));
     app.onRequest(acp.methods.agent.session.setConfigOption, (context) => this.setConfigOption(context.params));
     app.onNotification(acp.methods.agent.session.cancel, (context) => this.cancel(context.params));
@@ -296,7 +340,9 @@ export class T3AcpAgent {
     return {
       protocolVersion: 1,
       agentCapabilities: {
+        loadSession: true,
         promptCapabilities: { image: false, audio: false, embeddedContext: true },
+        sessionCapabilities: { list: {}, resume: {}, close: {} },
       },
       agentInfo: { name: "t3-acp-adapter", version: "0.1.0" },
     };
@@ -313,34 +359,64 @@ export class T3AcpAgent {
 
   private async createSession(params: acp.NewSessionRequest, client: acp.AgentContext): Promise<acp.NewSessionResponse> {
     const cwd = path.resolve(params.cwd);
-    const canonicalCwd = await canonicalPath(cwd);
-    const projects = await this.client.projects();
-    const canonicalProjects: T3Project[] = [];
-    for (const project of projects) {
-      canonicalProjects.push({ ...project, workspaceRoot: await canonicalPath(project.workspaceRoot) });
-    }
-    const project = findProjectForCwd(canonicalProjects, canonicalCwd);
+    const project = await this.projectForCwd(cwd, await this.client.projects());
+    const session = await this.openSession(randomUUID(), cwd, project, client);
+    return { sessionId: session.sessionId, configOptions: this.configOptions(session) };
+  }
+
+  /** The T3 project whose folder holds `cwd`, the deepest one when projects nest. */
+  private async projectForCwd(cwd: string, projects: ReadonlyArray<T3Project>): Promise<T3Project> {
+    const project = await this.findProject(cwd, projects);
     if (project === undefined) {
       throw new acp.RequestError(
         -32602,
         `No T3 project contains ${cwd}. Add this folder as a project in T3 Code, then start a new session.`,
       );
     }
+    return project;
+  }
+
+  private async findProject(cwd: string, projects: ReadonlyArray<T3Project>): Promise<T3Project | undefined> {
+    const canonicalCwd = await canonicalPath(cwd);
+    const canonicalProjects: T3Project[] = [];
+    for (const project of projects) {
+      canonicalProjects.push({ ...project, workspaceRoot: await canonicalPath(project.workspaceRoot) });
+    }
+    const found = findProjectForCwd(canonicalProjects, canonicalCwd);
+    // The project as T3 has it, not with the resolved root.
+    return found === undefined ? undefined : projects.find((project) => project.id === found.id);
+  }
+
+  /**
+   * A session on the project's defaults; with `thread`, one bound to that existing T3 thread, whose own
+   * model and mode it then shows.
+   */
+  private async openSession(sessionId: string, cwd: string, project: T3Project, client: acp.AgentContext, thread?: T3ThreadShell): Promise<SessionState> {
     // Fails now, not at the first prompt, when T3 has no model to start a thread with.
     const { settings, providers } = await this.client.config();
     const defaults = await this.resolveDefaults(project, settings, providers);
-    const sessionId = randomUUID();
+    const threadSelection = modelSelectionFrom(thread?.modelSelection);
+    const threadMode = typeof thread?.runtimeMode === "string" && RUNTIME_MODES.has(thread.runtimeMode) ? thread.runtimeMode : undefined;
+    const current =
+      thread === undefined
+        ? defaults
+        : { selection: threadSelection ?? defaults.selection, runtimeMode: threadMode ?? defaults.runtimeMode };
     const session: SessionState = {
       sessionId,
-      threadId: undefined,
+      threadId: thread?.id,
+      title: thread?.title,
+      history: undefined,
+      muted: false,
+      historyViews: [],
+      ready: Promise.resolve(),
       creatingThread: undefined,
       cwd,
       project,
-      selection: defaults.selection,
-      runtimeMode: defaults.runtimeMode,
+      selection: current.selection,
+      runtimeMode: current.runtimeMode,
       providers,
       configChosen: false,
-      applied: undefined,
+      applied: thread === undefined ? undefined : { selection: current.selection, runtimeMode: current.runtimeMode },
       configQueue: Promise.resolve(),
       applyingConfig: false,
       openedAt: 0,
@@ -362,12 +438,157 @@ export class T3AcpAgent {
       retryTimer: undefined,
       closed: false,
     };
-    // The editor may have gone away while the thread was being created.
+    // The editor may have gone away meanwhile.
     if (this.closed) throw new acp.RequestError(-32603, "The adapter is shutting down.");
+    // An overlapping load of the same session may have opened it meanwhile; the newest one wins.
+    const previous = this.sessions.get(sessionId);
+    if (previous !== undefined) this.closeSessionState(previous, "The session was reopened.");
     this.sessions.set(sessionId, session);
     info(`session ${sessionId} uses project "${project.title}" (${project.id})`);
     session.openedAt = performance.now();
-    return { sessionId, configOptions: this.configOptions(session) };
+    return session;
+  }
+
+  /** session/load ("replay": the editor shows the thread's history) and session/resume ("absorb"). */
+  private async reopenSession(
+    params: acp.LoadSessionRequest | acp.ResumeSessionRequest,
+    client: acp.AgentContext,
+    history: "replay" | "absorb",
+  ): Promise<acp.LoadSessionResponse> {
+    try {
+      return await this.reopen(params, client, history);
+    } catch (error) {
+      if (error instanceof acp.RequestError) throw error;
+      throw new acp.RequestError(-32603, describeError(error));
+    }
+  }
+
+  private async reopen(
+    params: acp.LoadSessionRequest | acp.ResumeSessionRequest,
+    client: acp.AgentContext,
+    history: "replay" | "absorb",
+  ): Promise<acp.LoadSessionResponse> {
+    const sessionId = params.sessionId;
+    const cwd = path.resolve(params.cwd);
+    // The editor may reopen a session it already has; the new one replaces it.
+    const previous = this.sessions.get(sessionId);
+    if (previous !== undefined) this.closeSessionState(previous);
+    const { projects, threads } = await this.client.shell();
+    const thread = threads.find((candidate) => candidate.id === sessionId);
+    if (thread !== undefined && thread.deletedAt != null) {
+      throw new acp.RequestError(-32002, "This T3 thread was deleted.");
+    }
+    if (thread === undefined) {
+      // A session the editor saved but never prompted in has no T3 thread yet; it gets one, with
+      // this id, on its first prompt.
+      const project = await this.projectForCwd(cwd, projects);
+      const session = await this.openSession(sessionId, cwd, project, client);
+      return { configOptions: this.configOptions(session) };
+    }
+    const project = projects.find((candidate) => candidate.id === thread.projectId && candidate.deletedAt == null);
+    if (project === undefined) throw new acp.RequestError(-32002, "The T3 project of this thread no longer exists.");
+    const session = await this.openSession(sessionId, cwd, project, client, thread);
+    session.history = history;
+    let markReady: () => void = () => {};
+    session.ready = new Promise<void>((resolve) => {
+      markReady = resolve;
+    });
+    try {
+      return await this.loadHistory(session, thread, history);
+    } finally {
+      markReady();
+    }
+  }
+
+  /** Watches the reopened thread and returns once its history reached the editor (or was absorbed). */
+  private async loadHistory(session: SessionState, thread: T3ThreadShell, history: "replay" | "absorb"): Promise<acp.LoadSessionResponse> {
+    const sessionId = session.sessionId;
+    info(`session ${sessionId} reopens T3 thread ${thread.id} (${history === "replay" ? "with history" : "without history"})`);
+    void this.watch(session);
+    const loaded = await this.waitForSnapshot(session, 30_000);
+    if (session.closed) throw new acp.RequestError(-32603, "The session was closed or reopened while loading.");
+    if (!loaded) {
+      this.closeSessionState(session);
+      throw new acp.RequestError(-32603, "T3 did not send this thread's history in time.");
+    }
+    for (const view of session.historyViews.splice(0)) {
+      while (view.fetches.size > 0) await Promise.allSettled([...view.fetches]);
+    }
+    await session.notifications;
+    if (session.closed) throw new acp.RequestError(-32603, "The session was closed or reopened while loading.");
+    return { configOptions: this.configOptions(session) };
+  }
+
+  /** Later pages of one listing reuse its first page's snapshot instead of fetching T3's whole list again. */
+  private async shellForList(paging: boolean): Promise<T3Shell> {
+    const cached = this.listShell;
+    if (paging && cached !== undefined && performance.now() - cached.at < LIST_SNAPSHOT_REUSE_MS) return cached.shell;
+    const shell = await this.client.shell();
+    this.listShell = { shell, at: performance.now() };
+    return shell;
+  }
+
+  private async listSessions(params: acp.ListSessionsRequest): Promise<acp.ListSessionsResponse> {
+    try {
+      const { projects, threads } = await this.shellForList(params.cursor != null);
+      const projectsById = new Map(projects.filter((project) => project.deletedAt == null).map((project) => [project.id, project]));
+      let only: T3Project | undefined;
+      if (params.cwd != null) {
+        only = await this.findProject(path.resolve(params.cwd), [...projectsById.values()]);
+        if (only === undefined) return { sessions: [] };
+      }
+      const listed = threads
+        .filter(
+          (thread) =>
+            thread.deletedAt == null &&
+            thread.archivedAt == null &&
+            isListedThread(thread) &&
+            projectsById.has(thread.projectId) &&
+            (only === undefined || thread.projectId === only.id),
+        )
+        .sort((left, right) => threadActivity(right).localeCompare(threadActivity(left)));
+      if (params.cursor != null && !/^\d+$/.test(params.cursor)) throw new acp.RequestError(-32602, `Bad cursor ${params.cursor}.`);
+      const start = params.cursor == null ? 0 : Number(params.cursor);
+      if (!Number.isSafeInteger(start)) throw new acp.RequestError(-32602, `Bad cursor ${params.cursor}.`);
+      const page = listed.slice(start, start + LIST_PAGE_SIZE);
+      const next = start + page.length;
+      return {
+        sessions: page.map((thread) => {
+          const activity = threadActivity(thread);
+          return {
+            sessionId: thread.id,
+            // Listed under the folder asked about, so the editor files it with that workspace.
+            cwd: params.cwd ?? projectsById.get(thread.projectId)?.workspaceRoot ?? "",
+            title: thread.title,
+            ...(activity === "" ? {} : { updatedAt: activity }),
+          };
+        }),
+        ...(next < listed.length ? { nextCursor: String(next) } : {}),
+      };
+    } catch (error) {
+      if (error instanceof acp.RequestError) throw error;
+      throw new acp.RequestError(-32603, describeError(error));
+    }
+  }
+
+  /** The editor no longer shows the session; a run it started keeps going in T3. */
+  private closeSession(params: acp.CloseSessionRequest): acp.CloseSessionResponse {
+    const session = this.sessions.get(params.sessionId);
+    if (session !== undefined) this.closeSessionState(session);
+    return {};
+  }
+
+  private closeSessionState(session: SessionState, reason = "The session was closed."): void {
+    if (this.sessions.get(session.sessionId) === session) this.sessions.delete(session.sessionId);
+    session.closed = true;
+    session.stream?.interrupt();
+    session.stream = undefined;
+    if (session.lostTimer !== undefined) clearTimeout(session.lostTimer);
+    if (session.retryTimer !== undefined) clearTimeout(session.retryTimer);
+    // A prompt still waiting ends now rather than never.
+    const active = session.active;
+    if (active !== undefined) this.failIfOpen(session, active, reason);
+    for (const waiter of session.snapshotWaiters.splice(0)) waiter();
   }
 
   /** The project's default model and approval mode, the way T3 picks them for a new thread. */
@@ -396,6 +617,8 @@ export class T3AcpAgent {
   }
 
   private async applyConfigOption(session: SessionState, params: acp.SetSessionConfigOptionRequest): Promise<acp.SetSessionConfigOptionResponse> {
+    // A change queued behind another can outlive its session.
+    if (session.closed) throw new acp.RequestError(-32602, `Unknown session ${session.sessionId}.`);
     const untouched = !session.configChosen && session.threadId === undefined && session.creatingThread === undefined;
     if (untouched && performance.now() - session.openedAt < this.ignoreReplayedChoicesMs) {
       // Too soon for a person to have opened a menu, and nothing was sent yet: the editor is
@@ -429,6 +652,7 @@ export class T3AcpAgent {
     session.applyingConfig = true;
     try {
       if (session.creatingThread !== undefined) await session.creatingThread.catch(() => undefined);
+      if (session.closed) throw new acp.RequestError(-32602, `Unknown session ${session.sessionId}.`);
       await this.applyToThread(session, selection, requestedMode);
     } catch (error) {
       // The editor still shows its menus from before this request, which may differ from the
@@ -478,8 +702,21 @@ export class T3AcpAgent {
   /** Keeps the editor's menus in step when the thread's model or mode changes in T3 itself. */
   private trackThreadSettings(session: SessionState, event: Record<string, unknown>): void {
     const type = event.type;
+    this.trackTitle(session, event.payload);
     if (type !== "thread.model-selection-updated" && type !== "thread.runtime-mode-updated" && type !== "thread.provider-switched") return;
     this.syncThreadSettings(session, event.payload);
+  }
+
+  /** T3 names threads after their first prompt; the editor's session list follows. */
+  private trackTitle(session: SessionState, thread: unknown): void {
+    if (!isObject(thread) || thread.id !== session.threadId) return;
+    if (typeof thread.title !== "string" || thread.title.trim() === "" || thread.title === session.title) return;
+    session.title = thread.title;
+    this.notifyUpdate(session, {
+      sessionUpdate: "session_info_update",
+      title: thread.title,
+      ...(typeof thread.updatedAt === "string" ? { updatedAt: thread.updatedAt } : {}),
+    });
   }
 
   /** Adopts the thread's model and mode as T3 reports them (an event's thread, or a snapshot's). */
@@ -518,9 +755,13 @@ export class T3AcpAgent {
       }
     }
     const created = { selection: session.selection, runtimeMode: session.runtimeMode };
+    // A placeholder until T3 names the thread after the first prompt; never sent to the editor.
+    const title = path.basename(session.cwd) || "ACP session";
+    session.title = title;
     const threadId = await this.client.createThread({
+      threadId: session.sessionId,
       projectId: session.project.id,
-      title: path.basename(session.cwd) || "ACP session",
+      title,
       modelSelection: created.selection,
       runtimeMode: created.runtimeMode,
       interactionMode: "default",
@@ -613,14 +854,16 @@ export class T3AcpAgent {
     session.lostTimer = timer;
   }
 
-  private waitForSnapshot(session: SessionState, timeoutMs: number): Promise<void> {
-    if (session.snapshotSeen) return Promise.resolve();
-    return new Promise<void>((resolve) => {
-      const timer = setTimeout(resolve, timeoutMs);
+  /** True once a snapshot arrived; false after the timeout or when the session closed. */
+  private waitForSnapshot(session: SessionState, timeoutMs: number): Promise<boolean> {
+    if (session.snapshotSeen) return Promise.resolve(true);
+    if (session.closed) return Promise.resolve(false);
+    return new Promise<boolean>((resolve) => {
+      const timer = setTimeout(() => resolve(false), timeoutMs);
       timer.unref();
       session.snapshotWaiters.push(() => {
         clearTimeout(timer);
-        resolve();
+        resolve(session.snapshotSeen);
       });
     });
   }
@@ -638,6 +881,12 @@ export class T3AcpAgent {
       throw new acp.RequestError(-32602, "The prompt contains no text.");
     }
 
+    // A prompt sent while the session is still being reopened goes after its history.
+    await session.ready;
+    if (session.closed) throw new acp.RequestError(-32602, `Unknown session ${params.sessionId}.`);
+    if (session.active !== undefined) {
+      throw new acp.RequestError(-32603, "A T3 run is already active in this session.");
+    }
     const active = createTurnView(randomUUID());
     session.active = active;
     session.ownMessageIds.add(active.messageId);
@@ -741,6 +990,7 @@ export class T3AcpAgent {
   }
 
   private handleValues(session: SessionState, values: ReadonlyArray<unknown>): void {
+    if (session.closed) return;
     for (const value of values) {
       if (!isObject(value)) continue;
       if (value.kind === "snapshot") {
@@ -778,13 +1028,23 @@ export class T3AcpAgent {
       session.lostTimer = undefined;
       info(`reconnected to T3 thread ${session.threadId}`);
     }
+    // A resumed session sends nothing before its response, which already carries the menus.
+    if (session.history === "absorb") session.muted = true;
     // After a reconnect, changes made in T3 while cut off arrive only in the snapshot.
     this.syncThreadSettings(session, projection.thread);
+    if (session.history === undefined) this.trackTitle(session, projection.thread);
+    else if (isObject(projection.thread) && typeof projection.thread.title === "string") session.title = projection.thread.title;
     const runs = Array.isArray(projection.runs) ? projection.runs : [];
     session.runs.clear();
     for (const run of runs) {
       if (isObject(run) && typeof run.id === "string" && typeof run.status === "string") session.runs.set(run.id, run.status);
     }
+    const history = session.history;
+    if (history !== undefined) {
+      session.history = undefined;
+      this.takeHistory(session, projection, history);
+    }
+    if (history === "absorb") session.muted = false;
     const active = session.active;
     if (active !== undefined && active.outcome === undefined) {
       for (const run of runs) {
@@ -804,6 +1064,53 @@ export class T3AcpAgent {
     }
     session.snapshotSeen = true;
     for (const waiter of session.snapshotWaiters.splice(0)) waiter();
+  }
+
+  /**
+   * Shows the thread's history in order (or only takes it in), one view per run. Each view then keeps
+   * mirroring its run, so a run still going continues where the history left off.
+   */
+  private takeHistory(session: SessionState, projection: Record<string, unknown>, history: "replay" | "absorb"): void {
+    const visible = Array.isArray(projection.visibleTurnItems) ? projection.visibleTurnItems : undefined;
+    const items: T3TurnItem[] =
+      visible !== undefined
+        ? visible
+            .filter((entry): entry is Record<string, unknown> => isObject(entry) && isObject(entry.item))
+            .sort((left, right) => (typeof left.position === "number" ? left.position : 0) - (typeof right.position === "number" ? right.position : 0))
+            .map((entry) => entry.item as T3TurnItem)
+        : (Array.isArray(projection.turnItems) ? projection.turnItems : [])
+            .filter((item): item is Record<string, unknown> => isObject(item))
+            .sort((left, right) => (typeof left.ordinal === "number" ? left.ordinal : 0) - (typeof right.ordinal === "number" ? right.ordinal : 0))
+            .map((item) => item as T3TurnItem);
+    const views = new Map<string, TurnView>();
+    session.muted = history === "absorb";
+    try {
+      for (const item of items) {
+        const runId = typeof item.runId === "string" ? item.runId : undefined;
+        const key = runId ?? "history";
+        let view = views.get(key);
+        if (view === undefined) {
+          view = createTurnView(`history:${key}`, true);
+          view.runId = runId;
+          views.set(key, view);
+        }
+        if (item.type === "user_message") this.mirrorUserMessage(session, view, item as T3TurnItem & { messageId?: unknown });
+        else this.handleTurnItem(session, view, item);
+      }
+    } finally {
+      session.muted = false;
+    }
+    for (const [key, view] of views) {
+      if (history === "replay") session.historyViews.push(view);
+      if (key === "history") continue;
+      session.mirrors.delete(key);
+      session.mirrors.set(key, view);
+      if (session.mirrors.size > MAX_MIRRORED_RUNS) {
+        const oldest = session.mirrors.keys().next().value;
+        if (oldest !== undefined) session.mirrors.delete(oldest);
+      }
+    }
+    debug(`${history === "replay" ? "replayed" : "absorbed"} ${items.length} history items`);
   }
 
   private trackRun(session: SessionState, event: Record<string, unknown>): void {
@@ -1010,15 +1317,17 @@ export class T3AcpAgent {
       (item.type === "file_change" && item.oldStr === undefined) ||
       ((item.type === "command_execution" || item.type === "dynamic_tool") &&
         (item as { outputOmitted?: unknown }).outputOmitted === true);
-    if (!wanted || typeof item.id !== "string") return;
+    if (!wanted || typeof item.id !== "string" || session.muted || session.closed) return;
     if (item.status !== "completed" && item.status !== "failed") return;
     const key = `${item.id}:${item.status}`;
     if (view.fetchedItems.has(key)) return;
     view.fetchedItems.add(key);
     const itemId = item.id;
-    const fetch: Promise<void> = this.client
-      .turnItem(threadOf(session), itemId)
+    const threadId = threadOf(session);
+    // A session closed while the fetch waited for a slot skips it.
+    const fetch: Promise<void> = this.limitFetch(() => (session.closed ? Promise.resolve(undefined) : this.client.turnItem(threadId, itemId)))
       .then((full) => {
+        if (session.closed) return;
         if (isObject(full) && full.id === itemId) this.sendTool(session, view, full as T3TurnItem);
       })
       .catch((error: unknown) => {
@@ -1028,6 +1337,22 @@ export class T3AcpAgent {
         view.fetches.delete(fetch);
       });
     view.fetches.add(fetch);
+  }
+
+  /** A thread's history can hold hundreds of edits; fetch their full items a few at a time. */
+  private async limitFetch<T>(fetch: () => Promise<T>): Promise<T> {
+    if (this.runningFetches >= MAX_PARALLEL_ITEM_FETCHES) {
+      await new Promise<void>((resolve) => this.fetchQueue.push(resolve));
+    } else {
+      this.runningFetches += 1;
+    }
+    try {
+      return await fetch();
+    } finally {
+      const next = this.fetchQueue.shift();
+      if (next !== undefined) next();
+      else this.runningFetches -= 1;
+    }
   }
 
   private handleTurnItem(session: SessionState, view: TurnView, item: T3TurnItem): void {
@@ -1254,9 +1579,11 @@ export class T3AcpAgent {
 
   /** Updates go out in order per session, including ones sent between prompts. */
   private notifyUpdate(session: SessionState, update: acp.SessionUpdate): void {
+    if (session.muted || session.closed) return;
     const notification: acp.SessionNotification = { sessionId: session.sessionId, update };
     session.notifications = session.notifications
-      .then(() => session.client.notify(acp.methods.client.session.update, notification))
+      // Updates queued before the session closed are dropped too.
+      .then(() => (session.closed ? undefined : session.client.notify(acp.methods.client.session.update, notification)))
       .catch((error: unknown) => {
         warn(`could not send an ACP update: ${describeError(error)}`);
       });
@@ -1314,12 +1641,7 @@ export class T3AcpAgent {
 
   close(): void {
     this.closed = true;
-    for (const session of this.sessions.values()) {
-      session.closed = true;
-      session.stream?.interrupt();
-      if (session.lostTimer !== undefined) clearTimeout(session.lostTimer);
-      if (session.retryTimer !== undefined) clearTimeout(session.retryTimer);
-    }
+    for (const session of [...this.sessions.values()]) this.closeSessionState(session, "The adapter is shutting down.");
     this.client.close();
   }
 }
