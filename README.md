@@ -8,31 +8,70 @@ Use [T3 Code](https://github.com/pingdotgg/t3code) threads from any editor that 
 
 > **Status:** early. Works for chatting with T3 threads from the editor: streaming replies, thinking, tool calls, file edits as diffs, approval prompts, cancel, @-mentions of files, symbols, selections and other context, model, approval and reasoning menus, reopening T3 threads from the editor's history, and subagents.
 
-## Usage
+## Requirements
 
-Build it, then point an editor that speaks ACP at the built entry point (or at the `t3-acp-adapter` bin once installed):
+- [T3 Code](https://github.com/pingdotgg/t3code), running on the same machine. The adapter connects to its local server at `http://127.0.0.1:3773`.
+- The `t3` CLI at `~/.t3/bin/t3`, where T3 installs it. The adapter uses it to pair with the server.
+- Node.js 22 or newer.
+- An editor that supports ACP agents, such as Zed or Lathe.
+
+## Install
+
+The adapter isn't on npm yet. Clone and build it:
 
 ```sh
+git clone https://github.com/rosebled/t3-acp-adapter
+cd t3-acp-adapter
 npm install
 npm run build
-npm test
 ```
+
+Then add it to your editor's settings (in Zed, `~/.config/zed/settings.json`):
 
 ```json
 "agent_servers": {
   "T3": {
     "type": "custom",
-    "command": "node",
-    "args": ["/path/to/t3-acp-adapter/dist/src/main.js"]
+    "command": "/absolute/path/to/node",
+    "args": ["/absolute/path/to/t3-acp-adapter/dist/src/main.js"]
   }
 }
 ```
 
-A new editor session creates a T3 thread in the project whose folder contains the editor's workspace, then streams replies, thinking, tool calls, file edits and approval prompts from T3 into the editor. The editor's toolbar offers T3's models (grouped by account), approval mode and reasoning level; a choice made before the first prompt sets up the thread, and later choices change it. Changes made to the thread in T3 show up in the editor too. Without a choice, a session follows the project's defaults in T3. Editors like Lathe and Zed remember every pick and replay it when a panel opens; the adapter ignores those replayed choices so new sessions start on T3's defaults (pass `--keep-editor-choices` to apply them instead). Pass `--provider <instanceId> --model <id>` to override the project's default model. The adapter pairs with the local T3 server (`http://127.0.0.1:3773`) using least-privilege scopes, saves the credential in `~/.config/t3-acp-adapter/credentials.json` (mode 0600) and re-pairs when the server rejects it; set `T3_ACP_ADAPTER_SERVER_URL` or `T3_ACP_ADAPTER_CLI` to use another server or CLI. `npm run smoke` runs an end-to-end check against a real local server and archives the thread it creates.
+Use absolute paths. Editors opened from the Dock or a launcher often don't get your shell's `PATH`, so `"command": "node"` can fail, especially with nvm or other version managers. Run `which node` to get the path.
+
+Open the agent panel, pick **T3** from the new-thread menu, and send a prompt. You don't need to sign in. On first use the adapter runs `t3 auth pairing create` with least-privilege scopes and saves the credential in `~/.config/t3-acp-adapter/credentials.json` (mode 0600). If the server later rejects that credential, the adapter pairs again.
+
+To update, run `git pull && npm run build`, then restart the agent (in Zed or Lathe, use **Reload Agent** in the panel's ⋯ menu, or restart the editor).
+
+## Options
+
+Add these to `args` after the path to `main.js`:
+
+| Option | Environment variable | Effect |
+| --- | --- | --- |
+| `--provider <instanceId> --model <id>` | | Model for new threads, instead of the project's default in T3 |
+| `--server <url>` | `T3_ACP_ADAPTER_SERVER_URL` | T3 server URL (default `http://127.0.0.1:3773`) |
+| `--cli <path>` | `T3_ACP_ADAPTER_CLI` | Path to the `t3` CLI |
+| `--keep-editor-choices` | | Apply the menu choices the editor remembers (see below) |
+| | `T3_ACP_ADAPTER_DEBUG=1` | Verbose logs on stderr |
+
+Put environment variables in the agent's `"env"` object in the editor settings.
+
+## Usage
+
+A new editor session creates a T3 thread in the project whose folder contains the editor's workspace, then streams replies, thinking, tool calls, file edits and approval prompts from T3 into the editor. The editor's toolbar offers T3's models (grouped by account), approval mode and reasoning level; a choice made before the first prompt sets up the thread, and later choices change it. Changes made to the thread in T3 show up in the editor too. Without a choice, a session follows the project's defaults in T3. Editors like Lathe and Zed remember every pick and replay it when a panel opens; the adapter ignores those replayed choices so new sessions start on T3's defaults (pass `--keep-editor-choices` to apply them instead).
 
 Each editor session is a T3 thread with the same id. The editor's history lists the project's T3 threads, newest first, including ones started in T3's web or mobile app, and reopening one replays its messages, tool calls and edits; a run still going there keeps streaming. Subagent threads, side chats, archived and deleted threads are left out of the list. Title changes T3 makes show up in the editor. Runs started in T3 itself (from the phone, or a background task finishing) stream into an open session too, and their approval prompts can be answered in either place; whichever answers first wins, and the other prompt goes away.
 
 Subagents and delegated tasks show as ACP subagents in editors that support them (Zed and Lathe): a card in the parent thread that opens the subagent's own T3 thread, streaming live, with its approval prompts and a Stop button for Claude subagents and T3 delegated tasks. Reopening a thread replays its subagents too. A finished subagent's thread stops being watched until it runs again. Editors without subagent support, and tasks running on another machine, get a plain card with the task's result.
+
+## Development
+
+```sh
+npm test        # builds, then runs the unit tests against a fake T3 server
+npm run smoke   # end-to-end check against your real local T3 server; archives the thread it creates
+```
 
 ## Not done yet
 
