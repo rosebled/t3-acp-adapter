@@ -64,7 +64,13 @@ async function main(): Promise<void> {
           }
         };
         child.stdout.on("data", (data: Buffer) => {
-          if (!closed) controller.enqueue(new Uint8Array(data));
+          if (closed) return;
+          try {
+            controller.enqueue(new Uint8Array(data));
+          } catch {
+            // the ACP connection closed the stream; late output (e.g. a command list) is dropped
+            closed = true;
+          }
         });
         child.stdout.on("end", close);
         child.stdout.on("error", close);
@@ -108,6 +114,11 @@ async function main(): Promise<void> {
           if (item.type === "diff") write(`  [diff] ${item.path}`);
           else if (item.type === "content" && item.content.type === "text") write(`  [content] ${JSON.stringify(item.content.text.slice(0, 120))}`);
         }
+        break;
+      }
+      case "available_commands_update": {
+        const names = update.availableCommands.map((command) => command.name);
+        write(`[commands] ${names.length}: ${names.slice(0, 8).join(", ")}${names.length > 8 ? ", …" : ""}`);
         break;
       }
       case "plan": {

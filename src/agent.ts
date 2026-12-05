@@ -34,6 +34,7 @@ import {
   type T3TurnItem,
   type ToolCallDescriptor,
 } from "./t3/map.js";
+import { EMPTY_CATALOG, commandCatalog, sameCommands, withSkillMention, type CommandCatalog, type T3ProviderCatalog } from "./t3/commands.js";
 import {
   EFFORT_CONFIG_ID,
   MODEL_CONFIG_ID,
@@ -68,6 +69,7 @@ export type T3Api = Pick<
   | "answerUserInput"
   | "turnItem"
   | "attachmentImage"
+  | "providerCatalog"
   | "close"
 >;
 
@@ -236,6 +238,17 @@ interface SessionState {
   readonly imagesSent: Set<string>;
   /** Aborted when the session closes, ending its image fetches. */
   readonly closing: AbortController;
+  /** The editor's `/` menu: T3's commands and skills for the session's provider and folder. */
+  commands: CommandCatalog;
+  /** Which provider and folder `commands` is for (or being fetched for). */
+  commandsKey: string | undefined;
+  /** Bumped on each provider or folder change, so older fetches and retries are ignored. */
+  commandsGeneration: number;
+  commandsRetry: NodeJS.Timeout | undefined;
+  /** The `/` menu the editor last received. */
+  sentCommands: ReadonlyArray<acp.AvailableCommand>;
+  /** Set once session/new, load or resume has answered; updates that must follow it wait until then. */
+  announced: boolean;
   /** Tool calls keyed by the provider's native item, so an approval reuses its command's card. */
   readonly nativeToolCalls: Map<string, string>;
   readonly nativeToolItemsSeen: Set<string>;
@@ -301,6 +314,12 @@ function createSessionState(
     ownMessageIds: new Set(),
     imagesSent: new Set(),
     closing: new AbortController(),
+    commands: EMPTY_CATALOG,
+    commandsKey: undefined,
+    commandsGeneration: 0,
+    commandsRetry: undefined,
+    sentCommands: [],
+    announced: false,
     nativeToolCalls: new Map(),
     nativeToolItemsSeen: new Set(),
     questionItems: new Set(),
@@ -408,6 +427,16 @@ const LIST_PAGE_SIZE = 50;
 const LIST_SNAPSHOT_REUSE_MS = 30_000;
 /** Full turn items fetched at once while replaying a long thread. */
 const MAX_PARALLEL_ITEM_FETCHES = 6;
+/** How long a provider's command list is reused, as T3's own composer does. */
+const CATALOG_TTL_MS = 5 * 60_000;
+const CATALOG_PENDING_RETRY_MS = 3_000;
+const CATALOG_PENDING_RETRIES = 3;
+
+/** Whether T3 is still building the provider's command list for `cwd`. */
+function catalogPending(provider: T3ProviderCatalog, cwd: string): boolean {
+  const snapshot = provider.workspaceSnapshots?.find((candidate) => candidate.cwd === cwd) as { slashCommandsPending?: unknown } | undefined;
+  return snapshot?.slashCommandsPending === true;
+}
 
 function threadActivity(thread: T3ThreadShell): string {
   return thread.latestUserMessageAt ?? thread.updatedAt ?? "";
@@ -457,6 +486,8 @@ export class T3AcpAgent {
   /** The editor shows ACP forms (elicitation), so T3's questions can be answered there. */
   private acceptsForms = false;
   private runningFetches = 0;
+  /** Provider command lists by provider and folder, shared by sessions. */
+  private readonly catalogs = new Map<string, { at: number; fetch: Promise<T3ProviderCatalog | undefined> }>();
   private listShell: { shell: T3Shell; at: number } | undefined;
   private readonly fetchQueue: Array<() => void> = [];
 
@@ -500,7 +531,9 @@ export class T3AcpAgent {
 
   private async newSession(params: acp.NewSessionRequest, client: acp.AgentContext): Promise<acp.NewSessionResponse> {
     try {
-      return await this.createSession(params, client);
+      const response = await this.createSession(params, client);
+      this.announceSession(response.sessionId);
+      return response;
     } catch (error) {
       if (error instanceof acp.RequestError) throw error;
       throw new acp.RequestError(-32603, describeError(error));
@@ -573,7 +606,9 @@ export class T3AcpAgent {
     history: "replay" | "absorb",
   ): Promise<acp.LoadSessionResponse> {
     try {
-      return await this.reopen(params, client, history);
+      const response = await this.reopen(params, client, history);
+      this.announceSession(params.sessionId);
+      return response;
     } catch (error) {
       if (error instanceof acp.RequestError) throw error;
       throw new acp.RequestError(-32603, describeError(error));
@@ -725,6 +760,8 @@ export class T3AcpAgent {
     if (this.sessions.get(session.sessionId) === session) this.sessions.delete(session.sessionId);
     session.closed = true;
     session.closing.abort();
+    if (session.commandsRetry !== undefined) clearTimeout(session.commandsRetry);
+    session.commandsRetry = undefined;
     session.stream?.interrupt();
     session.stream = undefined;
     this.withdrawApprovals(session);
@@ -754,6 +791,8 @@ export class T3AcpAgent {
   }
 
   private configOptions(session: SessionState): acp.SessionConfigOption[] {
+    // Every menu change passes here, so the `/` menu follows the model's provider.
+    this.syncCommands(session);
     return buildConfigOptions(session.providers, session.selection, session.runtimeMode);
   }
 
@@ -835,6 +874,87 @@ export class T3AcpAgent {
       await this.client.setThreadRuntimeMode(threadId, mode);
       applied.runtimeMode = mode;
     }
+  }
+
+  /**
+   * Keeps the editor's `/` menu on the session's provider and folder. Each provider change starts a
+   * new generation; results, retries and deliveries from an older one are ignored. Complete lists
+   * are cached for a few minutes; one T3 is still building is fetched again shortly, and a failed
+   * fetch clears the menu and is retried on the next menu change.
+   */
+  private syncCommands(session: SessionState): void {
+    if (session.closed || session.subagent !== undefined) return;
+    const instanceId = session.selection.instanceId;
+    const cwd = session.project.workspaceRoot;
+    const key = `${instanceId}\0${cwd}`;
+    if (key === session.commandsKey) return;
+    session.commandsKey = key;
+    session.commandsGeneration += 1;
+    if (session.commandsRetry !== undefined) clearTimeout(session.commandsRetry);
+    session.commandsRetry = undefined;
+    // Until the new list arrives, nothing is rewritten as another provider's skill.
+    session.commands = EMPTY_CATALOG;
+    this.fetchCommands(session, key, instanceId, cwd, session.commandsGeneration, 0);
+  }
+
+  private fetchCommands(session: SessionState, key: string, instanceId: string, cwd: string, generation: number, attempt: number): void {
+    const current = () => !session.closed && session.commandsGeneration === generation;
+    let cached = this.catalogs.get(key);
+    if (attempt > 0 || cached === undefined || performance.now() - cached.at > CATALOG_TTL_MS) {
+      const entry = { at: performance.now(), fetch: this.client.providerCatalog(instanceId, cwd) };
+      this.catalogs.set(key, entry);
+      // Only a complete list is kept; a failed, missing or still-building one is fetched afresh next time.
+      const drop = () => {
+        if (this.catalogs.get(key) === entry) this.catalogs.delete(key);
+      };
+      entry.fetch.then((provider) => {
+        if (provider === undefined || catalogPending(provider, cwd)) drop();
+      }, drop);
+      cached = entry;
+    }
+    cached.fetch.then(
+      (provider) => {
+        if (!current()) return;
+        if (provider !== undefined && catalogPending(provider, cwd) && attempt < CATALOG_PENDING_RETRIES) {
+          session.commandsRetry = setTimeout(() => {
+            session.commandsRetry = undefined;
+            if (current()) this.fetchCommands(session, key, instanceId, cwd, generation, attempt + 1);
+          }, CATALOG_PENDING_RETRY_MS);
+          session.commandsRetry.unref();
+        }
+        session.commands = commandCatalog(provider, cwd);
+        this.deliverCommands(session);
+      },
+      (error: unknown) => {
+        debug(`could not list T3's commands for ${instanceId}: ${describeError(error)}`);
+        if (!current()) return;
+        // The menu must not keep the previous provider's commands; a later menu change tries again.
+        session.commands = EMPTY_CATALOG;
+        session.commandsKey = undefined;
+        this.deliverCommands(session);
+      },
+    );
+  }
+
+  /** Tells the editor the `/` menu when it differs from what it has, once the session is announced. */
+  private deliverCommands(session: SessionState): void {
+    if (!session.announced || session.closed) return;
+    const commands = session.commands.commands;
+    if (sameCommands(session.sentCommands, commands)) return;
+    session.sentCommands = commands;
+    this.notifyUpdate(session, { sessionUpdate: "available_commands_update", availableCommands: commands });
+  }
+
+  /** After session/new, load or resume has answered: updates that must follow the response may go now. */
+  private announceSession(sessionId: string): void {
+    // Taken now: an overlapping reopen may replace the session before the timer runs.
+    const session = this.sessions.get(sessionId);
+    if (session === undefined) return;
+    setTimeout(() => {
+      if (session.closed || session.announced) return;
+      session.announced = true;
+      this.deliverCommands(session);
+    }, 0).unref();
   }
 
   /** Makes the menus match the thread's known state, telling the editor when they change (or always). */
@@ -1036,7 +1156,7 @@ export class T3AcpAgent {
     if (session.active !== undefined) {
       throw new acp.RequestError(-32603, "A T3 run is already active in this session.");
     }
-    const text = promptFromBlocks(params.prompt, readSavedFile);
+    const text = withSkillMention(promptFromBlocks(params.prompt, readSavedFile), session.commands);
     let images: ImageUpload[];
     try {
       images = imagesFromBlocks(params.prompt);

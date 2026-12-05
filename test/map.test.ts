@@ -3,6 +3,7 @@ import path from "node:path";
 import { test } from "node:test";
 
 import { findProjectForCwd, isActiveRunStatus } from "../src/t3/client.js";
+import { commandCatalog, withSkillMention } from "../src/t3/commands.js";
 import {
   DeltaTracker,
   approvalOptions,
@@ -355,4 +356,25 @@ test("images become T3 uploads, named after their file or paste, with sizes chec
   assert.throws(() => imagesFromBlocks([{ type: "image", data: big, mimeType: "image/png" }]), (error) => error instanceof PromptImageError && /10 MB/.test(error.message));
   assert.throws(() => imagesFromBlocks([{ type: "image", data, mimeType: "image/svg+xml" }]), PromptImageError);
   assert.throws(() => imagesFromBlocks([{ type: "image", data, mimeType: "toString" }]), PromptImageError);
+});
+
+test("the command catalog falls back to machine-wide lists and keeps skill names for $mentions", () => {
+  const catalog = commandCatalog(
+    {
+      slashCommands: [{ name: "/goal", input: { hint: "Objective" } }, { name: "" }, { name: "goal" }],
+      skills: [{ name: "$Deploy", shortDescription: "Ship", description: "Long", enabled: true }],
+      workspaceSnapshots: [{ cwd: "/elsewhere", slashCommands: [] }],
+    },
+    "/p",
+  );
+  assert.deepEqual(catalog.commands, [
+    { name: "goal", description: "", input: { hint: "Objective" } },
+    { name: "Deploy", description: "Ship" },
+  ]);
+  assert.equal(withSkillMention("  /deploy now", catalog), "  $deploy now");
+  assert.equal(withSkillMention("/Deploy", catalog), "$Deploy");
+  assert.equal(withSkillMention("/deployer", catalog), "/deployer");
+  assert.equal(withSkillMention("/goal ship it", catalog), "/goal ship it");
+  assert.deepEqual(commandCatalog(undefined, "/p").commands, []);
+  assert.deepEqual(commandCatalog({ slashCommands: [{ name: "/" }, { name: "/ compact" }], skills: [{ name: "$", enabled: true }] }, "/p").commands, [{ name: "compact", description: "" }]);
 });

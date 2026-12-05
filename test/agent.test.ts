@@ -7,6 +7,7 @@ import { test } from "node:test";
 import * as acp from "@agentclientprotocol/sdk";
 
 import { T3AcpAgent, type T3Api } from "../src/agent.js";
+import type { T3ProviderCatalog } from "../src/t3/commands.js";
 import type { ImageUpload } from "../src/t3/map.js";
 import type { RpcStream } from "../src/t3/socket.js";
 
@@ -60,6 +61,10 @@ class FakeT3 {
   settings: Record<string, unknown> = { defaultModelSelection: { instanceId: "claudeAgent", model: "test-model" } };
   readonly created: Array<Record<string, unknown>> = [];
   providers: Array<Record<string, unknown>> = [];
+  /** Slash commands and skills by provider instance, as server.refreshProviders returns them. */
+  readonly catalogs = new Map<string, T3ProviderCatalog>();
+  readonly catalogCalls: Array<{ instanceId: string; cwd: string }> = [];
+  readonly catalogFailures = new Set<string>();
   readonly threadCommands: Array<Record<string, unknown>> = [];
   /** Runs inside a thread command before it resolves; throwing makes T3 reject the command. */
   onThreadCommand: (command: Record<string, unknown>) => void | Promise<void> = () => {};
@@ -77,6 +82,11 @@ class FakeT3 {
         return { projects: this.projectList(), threads: this.shellThreads };
       },
       config: async () => ({ settings: this.settings, providers: this.providers }),
+      providerCatalog: async (instanceId: string, cwd: string) => {
+        this.catalogCalls.push({ instanceId, cwd });
+        if (this.catalogFailures.has(instanceId)) throw new Error("refresh failed");
+        return this.catalogs.get(instanceId);
+      },
       setThreadModel: async (threadId: string, modelSelection: unknown) => {
         const command = { type: "model", threadId, modelSelection };
         await this.onThreadCommand(command);
@@ -2628,5 +2638,104 @@ test("closing a session while its history's images load ends the load at once", 
     await waitFor(() => fake.imageFetches.length === 1);
     await context.request(acp.methods.agent.session.close, { sessionId: "t-1" });
     await assert.rejects(loading, /closed or reopened/);
+  });
+});
+
+function commandsOf(editor: Editor): string[][] {
+  return editor.updates
+    .filter((update): update is acp.AvailableCommandsUpdate & { sessionUpdate: "available_commands_update" } => update.sessionUpdate === "available_commands_update")
+    .map((update) => update.availableCommands.map((command) => command.name));
+}
+
+test("the editor's / menu lists T3's commands and skills, and follows the model's provider", async () => {
+  const fake = new FakeT3();
+  fake.providers = menuProviders();
+  fake.settings = { defaultModelSelection: { instanceId: "claudeAgent", model: "opus" }, defaultRuntimeMode: "auto" };
+  fake.catalogs.set("claudeAgent", {
+    slashCommands: [{ name: "machine-only" }],
+    workspaceSnapshots: [
+      {
+        cwd: fake.workspace,
+        slashCommands: [{ name: "compact", description: "Summarize", input: { hint: "<instructions>" } }, { name: "review" }],
+        skills: [
+          { name: "deploy", description: "Ship it", enabled: true },
+          { name: "review", enabled: true },
+          { name: "off", enabled: false },
+          { name: "agent-only", enabled: true, userInvocable: false },
+        ],
+      },
+    ],
+  });
+  fake.catalogs.set("opencode", { slashCommands: [{ name: "init", description: "Set up AGENTS.md" }] });
+  await withAgent(fake, async (context, editor) => {
+    const sessionId = await newSession(context, fake);
+    await waitFor(() => commandsOf(editor).length === 1);
+    const update = editor.updates.find((candidate) => candidate.sessionUpdate === "available_commands_update") as acp.AvailableCommandsUpdate;
+    assert.deepEqual(update.availableCommands, [
+      { name: "compact", description: "Summarize", input: { hint: "<instructions>" } },
+      { name: "review", description: "" },
+      { name: "deploy", description: "Ship it" },
+    ]);
+    assert.deepEqual(fake.catalogCalls, [{ instanceId: "claudeAgent", cwd: fake.workspace }]);
+
+    // A picked skill goes to T3 as a $mention; commands and plain text go as typed.
+    for (const text of ["/deploy to staging", "/compact keep the plan", "/unknown thing", "use /deploy later"]) {
+      fake.onDispatch = (id) => fake.emit({ type: "run.created", payload: { id: `run-${text}`, userMessageId: id, status: "completed" } });
+      await prompt(context, sessionId, text);
+    }
+    assert.deepEqual(fake.dispatched.map((sent) => sent.text), ["$deploy to staging", "/compact keep the plan", "/unknown thing", "use /deploy later"]);
+
+    // Switching to another provider's model swaps the menu.
+    await context.request(acp.methods.agent.session.setConfigOption, { sessionId, configId: "model", value: "opencode::opencode-go/flash" });
+    await waitFor(() => commandsOf(editor).length === 2);
+    assert.deepEqual(commandsOf(editor)[1], ["init"]);
+
+    // A second session on the same provider and folder reuses the list.
+    const before = fake.catalogCalls.length;
+    await newSession(context, fake);
+    await waitFor(() => commandsOf(editor).length === 3);
+    assert.equal(fake.catalogCalls.length, before);
+  });
+});
+
+test("a provider whose commands can't be listed clears the menu, and a later menu change retries", async () => {
+  const fake = new FakeT3();
+  fake.providers = menuProviders();
+  fake.settings = { defaultModelSelection: { instanceId: "claudeAgent", model: "opus" }, defaultRuntimeMode: "auto" };
+  fake.catalogs.set("claudeAgent", { slashCommands: [{ name: "compact" }], skills: [{ name: "deploy", enabled: true }] });
+  fake.catalogs.set("opencode", { slashCommands: [{ name: "init" }] });
+  fake.catalogFailures.add("opencode");
+  await withAgent(fake, async (context, editor) => {
+    const sessionId = await newSession(context, fake);
+    await waitFor(() => commandsOf(editor).length === 1);
+    await context.request(acp.methods.agent.session.setConfigOption, { sessionId, configId: "model", value: "opencode::opencode-go/flash" });
+    await waitFor(() => commandsOf(editor).length === 2);
+    assert.deepEqual(commandsOf(editor)[1], [], "the other provider's commands are gone");
+    fake.onDispatch = (id) => fake.emit({ type: "run.created", payload: { id: "run-x", userMessageId: id, status: "completed" } });
+    await prompt(context, sessionId, "/deploy now");
+    assert.equal(fake.dispatched[0]?.text, "/deploy now", "not rewritten as the other provider's skill");
+
+    fake.catalogFailures.delete("opencode");
+    await context.request(acp.methods.agent.session.setConfigOption, { sessionId, configId: "mode", value: "approval-required" });
+    await waitFor(() => commandsOf(editor).length === 3);
+    assert.deepEqual(commandsOf(editor)[2], ["init"]);
+  });
+});
+
+test("a list T3 is still building is fetched again, and isn't kept for other sessions", async () => {
+  const fake = new FakeT3();
+  fake.settings = { defaultModelSelection: { instanceId: "claudeAgent", model: "opus" } };
+  fake.providers = menuProviders();
+  fake.catalogs.set("claudeAgent", { workspaceSnapshots: [{ cwd: fake.workspace, slashCommands: [{ name: "compact" }], slashCommandsPending: true }] });
+  await withAgent(fake, async (context, editor) => {
+    const first = await newSession(context, fake);
+    await waitFor(() => commandsOf(editor).length === 1);
+    await context.request(acp.methods.agent.session.close, { sessionId: first });
+    fake.catalogs.set("claudeAgent", { workspaceSnapshots: [{ cwd: fake.workspace, slashCommands: [{ name: "compact" }, { name: "review" }] }] });
+    const calls = fake.catalogCalls.length;
+    await newSession(context, fake);
+    await waitFor(() => commandsOf(editor).length === 2);
+    assert.equal(fake.catalogCalls.length, calls + 1, "fetched at once, not after the retry delay");
+    assert.deepEqual(commandsOf(editor)[1], ["compact", "review"]);
   });
 });

@@ -68,6 +68,8 @@ Questions the agent asks (such as Claude's AskUserQuestion) appear on a card and
 
 Images pasted or @-mentioned in the editor go to T3 as message attachments (PNG, JPEG, GIF and WebP, up to 10 MB each, as in T3's own app), and images attached in T3 show in the editor's copy of the message, including when a thread is reopened.
 
+The editor's `/` menu lists what T3's composer offers for the session's model in that project: the provider's slash commands (such as `/compact`) and the skills you can invoke. It follows the model menu when you switch providers. Commands go to T3 as typed; a skill picked from the menu is sent as T3's `$skill` mention.
+
 Subagents and delegated tasks show as ACP subagents in editors that support them (Zed and Lathe): a card in the parent thread that opens the subagent's own T3 thread, streaming live, with its approval prompts and a Stop button for Claude subagents and T3 delegated tasks. Reopening a thread replays its subagents too. A finished subagent's thread stops being watched until it runs again. Editors without subagent support, and tasks running on another machine, get a plain card with the task's result.
 
 ## Development
@@ -79,7 +81,6 @@ npm run smoke   # end-to-end check against your real local T3 server; archives t
 
 ## Not done yet
 
-- Slash commands.
 - Rewinding to an earlier message mapped to T3's checkpoint rollback.
 
 ## Why

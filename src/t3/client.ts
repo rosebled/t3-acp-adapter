@@ -4,6 +4,7 @@ import path from "node:path";
 
 import { debug, describeError, info } from "../log.js";
 import type { ServerAuth } from "./auth.js";
+import type { T3ProviderCatalog } from "./commands.js";
 import type { ImageUpload } from "./map.js";
 import type { T3Provider } from "./models.js";
 import { T3RpcSocket, type RpcStream } from "./socket.js";
@@ -313,6 +314,13 @@ export class T3Client {
     const type = (response.headers.get("content-type") ?? mimeType ?? "").split(";")[0]!.trim().toLowerCase();
     if (!type.startsWith("image/")) return undefined;
     return { type: "image", data: Buffer.from(await response.arrayBuffer()).toString("base64"), mimeType: type };
+  }
+
+  /** The provider's slash commands and skills, with its snapshot for `cwd` (T3 scans the folder if needed). */
+  async providerCatalog(instanceId: string, cwd: string): Promise<T3ProviderCatalog | undefined> {
+    const result = await this.rpc<{ providers?: unknown }>("server.refreshProviders", { instanceId, cwd });
+    const providers = Array.isArray(result?.providers) ? (result.providers as Array<{ instanceId?: unknown } & T3ProviderCatalog>) : [];
+    return providers.find((provider) => provider.instanceId === instanceId);
   }
 
   async archiveThread(threadId: string): Promise<void> {
