@@ -1,6 +1,6 @@
 # t3-acp-adapter
 
-Use [T3 Code](https://github.com/pingdotgg/t3code) threads from any editor that supports the [Agent Client Protocol](https://agentclientprotocol.com) (ACP), such as Zed or [Lathe](https://github.com/paterschris/lathe).
+Use [T3 Code](https://github.com/pingdotgg/t3code) threads from any editor that supports the [Agent Client Protocol](https://agentclientprotocol.com) (ACP), such as Zed, [Lathe](https://github.com/paterschris/lathe) or Devin Desktop.
 
 > **Disclaimer:** this is an independent community project. It is not affiliated with, endorsed by or sponsored by T3 Code, T3 Tools Inc. or Ping.gg.
 
@@ -13,7 +13,7 @@ Use [T3 Code](https://github.com/pingdotgg/t3code) threads from any editor that 
 - [T3 Code](https://github.com/pingdotgg/t3code), running on the same machine. The adapter connects to its local server at `http://127.0.0.1:3773`.
 - The `t3` CLI at `~/.t3/bin/t3`, where T3 installs it. The adapter uses it to pair with the server.
 - Node.js 22 or newer.
-- An editor that supports ACP agents, such as Zed or Lathe.
+- An editor that supports ACP agents, such as Zed, Lathe or Devin Desktop.
 
 ## Install
 
@@ -43,6 +43,45 @@ Use absolute paths. Editors opened from the Dock or a launcher often don't get y
 Open the agent panel, pick **T3 Code** from the new-thread menu, and send a prompt. You don't need to sign in. On first use the adapter runs `t3 auth pairing create` with least-privilege scopes and saves the credential in `~/.config/t3-acp-adapter/credentials.json` (mode 0600). If the server later rejects that credential, the adapter pairs again.
 
 To update, run `git pull && npm run build`, then restart the agent (in Zed or Lathe, use **Reload Agent** in the panel's ⋯ menu, or restart the editor).
+
+### Devin Desktop
+
+Devin Desktop reads custom ACP agents from a local registry file, `~/.windsurf/acp/registry.json` (the command palette's **Devin: Open Local ACP Agent Registry** opens it). Add an entry for the adapter:
+
+```json
+{
+  "version": "1.0.0",
+  "agents": [
+    {
+      "id": "t3-code",
+      "name": "T3 Code",
+      "version": "0.1.0",
+      "description": "T3 Code threads via t3-acp-adapter",
+      "distribution": {
+        "binary": {
+          "darwin-aarch64": {
+            "archive": "",
+            "cmd": "/absolute/path/to/node",
+            "args": ["/absolute/path/to/t3-acp-adapter/dist/src/main.js"]
+          }
+        }
+      }
+    }
+  ]
+}
+```
+
+With `"archive": ""`, Devin runs `cmd` as given. The key is your platform: `darwin`, `linux` or `windows`, followed by `-aarch64` or `-x86_64`. Use absolute paths, as above.
+
+Devin only starts registered agents that are enabled. Add this to its user settings (on macOS, `~/Library/Application Support/Devin/User/settings.json`):
+
+```json
+"devin.acp.enabledAgents": { "t3-code": true }
+```
+
+Then run **Devin: Reload ACP Connections** from the command palette, open the agent panel, and pick **T3 Code** in the agent chip under the prompt box. Run **Devin: Reload ACP Connections** again after each `npm run build`.
+
+Devin doesn't support ACP subagents, so subagents show as plain cards with their prompt and result.
 
 ## Options
 
