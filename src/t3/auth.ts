@@ -48,7 +48,7 @@ export function resolveCliPath(explicit?: string): string {
 
 /**
  * On Windows, Node can't run a `.cmd`/`.bat` file (or find one on PATH) without a shell, so the
- * command line goes to cmd.exe as one verbatim argument with each part quoted. Elsewhere the CLI
+ * command line goes to cmd.exe as one verbatim argument with every part quoted. Elsewhere the CLI
  * runs directly.
  */
 export function cliInvocation(
@@ -61,8 +61,10 @@ export function cliInvocation(
     return { file: cliPath, args: [...args], windowsVerbatimArguments: false };
   }
   const quote = (part: string): string => {
-    if (/["%^&|<>!\r\n]/.test(part)) throw new AuthError(`Can't pass ${JSON.stringify(part)} to cmd.exe safely.`);
-    return /\s/.test(part) || part.length === 0 ? `"${part}"` : part;
+    // Quoted, cmd.exe treats spaces, commas, semicolons, equals signs, parentheses and slashes as text.
+    // A trailing backslash would escape the closing quote for the program's own argument parser.
+    if (/["%^&|<>!\r\n]|\\$/.test(part)) throw new AuthError(`Can't pass ${JSON.stringify(part)} to cmd.exe safely.`);
+    return `"${part}"`;
   };
   const line = [cliPath, ...args].map(quote).join(" ");
   return { file: comSpec, args: ["/d", "/s", "/c", `"${line}"`], windowsVerbatimArguments: true };
