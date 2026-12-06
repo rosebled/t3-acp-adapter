@@ -243,7 +243,94 @@ test("diff parsing uses hunk line counts and refuses multi-file diffs", () => {
 
 test("diff parsing accepts git's extended headers for a new file", () => {
   const diff = ["diff --git a/a.ts b/a.ts", "new file mode 100644", "index 0000000..e69de29", "--- /dev/null", "+++ b/a.ts", "@@ -0,0 +1,1 @@", "+hello"].join("\n");
-  assert.deepEqual(diffHunks(diff), [{ oldText: "", newText: "hello" }]);
+  assert.deepEqual(diffHunks(diff), [{ oldText: null, newText: "hello\n" }]);
+});
+
+test("a diff that creates a file reports the whole file with no old text", () => {
+  // Claude's Write tool, as T3 reports it.
+  const claude = "--- /dev/null\n+++ /tmp/new.txt\n@@ -0,0 +1,2 @@\n+hello\n+world\n";
+  assert.deepEqual(diffHunks(claude), [{ oldText: null, newText: "hello\nworld\n" }]);
+  const tool = describeToolItem({ id: "f2", type: "file_change", fileName: "/tmp/new.txt", status: "completed", diffStr: claude }, cwd);
+  assert.deepEqual(tool?.content, [{ type: "diff", path: "/tmp/new.txt", oldText: null, newText: "hello\nworld\n" }]);
+  // Codex quotes the paths in its git header.
+  const codex = 'diff --git "a//tmp/new.txt" "b//tmp/new.txt"\n--- /dev/null\n+++ "b//tmp/new.txt"\n@@ -0,0 +1,2 @@\n+hello\n+world\n';
+  assert.deepEqual(diffHunks(codex), [{ oldText: null, newText: "hello\nworld\n" }]);
+  const noNewline = ["--- /dev/null", "+++ b/x", "@@ -0,0 +1,2 @@", "+hello", "+world", "\\ No newline at end of file"].join("\n");
+  assert.deepEqual(diffHunks(noNewline), [{ oldText: null, newText: "hello\nworld" }]);
+  // Filling an existing empty file is an ordinary edit.
+  const emptyFile = ["--- a/x", "+++ b/x", "@@ -0,0 +1,1 @@", "+hello"].join("\n");
+  assert.deepEqual(diffHunks(emptyFile), [{ oldText: "", newText: "hello" }]);
+});
+
+test("a diff over several files becomes diff cards for each file", () => {
+  // One Codex apply_patch that edits a.txt and creates b.txt, as T3 reports it.
+  const diff = [
+    'diff --git "a//tmp/p/a.txt" "b//tmp/p/a.txt"',
+    '--- "a//tmp/p/a.txt"',
+    '+++ "b//tmp/p/a.txt"',
+    "@@ -1,2 +1,2 @@",
+    " one",
+    "-two",
+    "+TWO",
+    'diff --git "a//tmp/p/b.txt" "b//tmp/p/b.txt"',
+    "--- /dev/null",
+    '+++ "b//tmp/p/b.txt"',
+    "@@ -0,0 +1,2 @@",
+    "+hello",
+    "+world",
+    "",
+  ].join("\n");
+  const changes = [{ operation: "update", path: "/tmp/p/a.txt" }, { operation: "add", path: "/tmp/p/b.txt" }];
+  const tool = describeToolItem({ id: "f3", type: "file_change", fileName: "/tmp/p/a.txt", changes, status: "completed", diffStr: diff }, cwd);
+  assert.deepEqual(tool?.content, [
+    { type: "diff", path: "/tmp/p/a.txt", oldText: "one\ntwo", newText: "one\nTWO" },
+    { type: "diff", path: "/tmp/p/b.txt", oldText: null, newText: "hello\nworld\n" },
+  ]);
+  // Plain git headers name paths relative to the project.
+  const relative = ["--- a/src/x.ts", "+++ b/src/x.ts", "@@ -1 +1 @@", "-a", "+b", "--- a/y.ts", "+++ b/y.ts", "@@ -1 +1 @@", "-c", "+d"].join("\n");
+  const relativeTool = describeToolItem(
+    { id: "f4", type: "file_change", changes: [{ path: "src/x.ts" }, { path: "y.ts" }], status: "completed", diffStr: relative },
+    "/proj",
+  );
+  assert.deepEqual(
+    relativeTool?.content?.map((c) => (c.type === "diff" ? c.path : c.type)),
+    ["/proj/src/x.ts", "/proj/y.ts"],
+  );
+  // A part naming a file the item doesn't list shows the raw diff instead.
+  const stray = describeToolItem(
+    { id: "f5", type: "file_change", changes: [{ path: "src/x.ts" }, { path: "other.ts" }], status: "completed", diffStr: relative },
+    "/proj",
+  );
+  assert.deepEqual(stray?.content, [{ type: "content", content: { type: "text", text: relative } }]);
+});
+
+test("diff parts find their files through git's prefixes and quoting", () => {
+  // A project folder named b must not claim the root foo.ts.
+  const nested = [
+    "diff --git a/foo.ts b/foo.ts", "--- a/foo.ts", "+++ b/foo.ts", "@@ -1 +1 @@", "-old-root", "+new-root",
+    "diff --git a/b/foo.ts b/b/foo.ts", "--- a/b/foo.ts", "+++ b/b/foo.ts", "@@ -1 +1 @@", "-old-in-b", "+new-in-b",
+  ].join("\n");
+  const nestedTool = describeToolItem(
+    { id: "r1", type: "file_change", changes: [{ path: "foo.ts" }, { path: "b/foo.ts" }], status: "completed", diffStr: nested },
+    "/proj",
+  );
+  assert.deepEqual(nestedTool?.content?.map((c) => (c.type === "diff" ? [c.path, c.newText] : c.type)), [
+    ["/proj/foo.ts", "new-root"],
+    ["/proj/b/foo.ts", "new-in-b"],
+  ]);
+  // Git writes non-ASCII bytes as octal escapes inside quotes.
+  const quoted = [
+    'diff --git "a/caf\\303\\251 \\"x\\".txt" "b/caf\\303\\251 \\"x\\".txt"',
+    '--- "a/caf\\303\\251 \\"x\\".txt"',
+    '+++ "b/caf\\303\\251 \\"x\\".txt"',
+    "@@ -1 +1 @@", "-old", "+new",
+    "diff --git a/other.txt b/other.txt", "--- a/other.txt", "+++ b/other.txt", "@@ -1 +1 @@", "-a", "+b",
+  ].join("\n");
+  const quotedTool = describeToolItem(
+    { id: "r2", type: "file_change", changes: [{ path: 'café "x".txt' }, { path: "other.txt" }], status: "completed", diffStr: quoted },
+    "/proj",
+  );
+  assert.deepEqual(quotedTool?.content?.map((c) => (c.type === "diff" ? c.path : c.type)), ['/proj/café "x".txt', "/proj/other.txt"]);
 });
 
 test("mentions become paths, and selections keep their text", () => {

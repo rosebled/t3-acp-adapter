@@ -145,29 +145,46 @@ function fileChangePaths(item: T3TurnItem, cwd: string): string[] {
   return [...paths];
 }
 
+type DiffHunk = { oldText: string | null; newText: string };
+
+/** One file's part of a unified diff: the paths from its `---`/`+++` headers and its hunks. */
+type FileDiff = { oldPath?: string; newPath?: string; hunks: DiffHunk[] };
+
 /**
- * Splits a single-file unified diff into the before/after text of each hunk, so editors can
- * draw real diff cards. Line counts from each `@@` header decide where a hunk ends, so content
- * lines that look like headers are read correctly. Returns [] for anything else, including
- * diffs that span more than one file.
+ * Splits a unified diff into its files and each file's hunks (the before/after text of each
+ * hunk), so editors can draw real diff cards. Line counts from each `@@` header decide where a
+ * hunk ends, so content lines that look like headers are read correctly. A new file starts at a
+ * `diff --git` line, or at a `---` line once the current file has its own. Returns undefined for
+ * anything that doesn't parse as a diff.
+ *
+ * A file the diff creates (`--- /dev/null` and one hunk adding every line) comes back as a
+ * single hunk with `oldText: null` and the file's whole text, final newline included, as ACP
+ * describes new files. Editors that review agent edits can then undo it by deleting the file.
  */
-export function diffHunks(diff: string): Array<{ oldText: string; newText: string }> {
-  const hunks: Array<{ oldText: string; newText: string }> = [];
+function parseDiff(diff: string): FileDiff[] | undefined {
+  const files: Array<FileDiff & { hunks: Array<{ oldText: string; newText: string }>; newFileText?: string }> = [];
   const lines = diff.split(/\r?\n/);
-  let fileHeaders = 0;
-  let gitHeaders = 0;
+  let current: (typeof files)[number] | undefined;
+  const startFile = () => {
+    current = { hunks: [] };
+    files.push(current);
+    return current;
+  };
   let index = 0;
   while (index < lines.length) {
     const line = lines[index]!;
     const header = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(line);
     if (header === null) {
-      // Header lines between hunks (git's "new file mode", "rename from", "index", ...) are skipped.
-      if (line.startsWith("--- ")) fileHeaders++;
-      if (line.startsWith("diff --git ")) gitHeaders++;
-      if (fileHeaders > 1 || gitHeaders > 1) return [];
+      // Other header lines (git's "new file mode", "rename from", "index", ...) are skipped.
+      if (line.startsWith("diff --git ")) startFile();
+      else if (line.startsWith("--- ")) {
+        const file = current === undefined || current.oldPath !== undefined || current.hunks.length > 0 ? startFile() : current;
+        file.oldPath = headerPath(line);
+      } else if (line.startsWith("+++ ")) (current ?? startFile()).newPath = headerPath(line);
       index++;
       continue;
     }
+    const file = current ?? startFile();
     let oldLeft = header[1] === undefined ? 1 : Number(header[1]);
     let newLeft = header[2] === undefined ? 1 : Number(header[2]);
     const oldLines: string[] = [];
@@ -191,13 +208,78 @@ export function diffHunks(diff: string): Array<{ oldText: string; newText: strin
         oldLeft--;
         newLeft--;
       } else {
-        return [];
+        return undefined;
       }
     }
-    if (oldLeft > 0 || newLeft > 0) return [];
-    if (oldLines.length > 0 || newLines.length > 0) hunks.push({ oldText: oldLines.join("\n"), newText: newLines.join("\n") });
+    if (oldLeft > 0 || newLeft > 0) return undefined;
+    if (oldLines.length > 0 || newLines.length > 0) {
+      if (file.oldPath === "/dev/null" && file.hunks.length === 0 && oldLines.length === 0 && Number(header[1] ?? 1) === 0) {
+        // The "\ No newline at end of file" marker, if any, follows the last added line.
+        const finalNewline = lines[index]?.startsWith("\\") ? "" : "\n";
+        file.newFileText = newLines.join("\n") + finalNewline;
+      }
+      file.hunks.push({ oldText: oldLines.join("\n"), newText: newLines.join("\n") });
+    }
   }
-  return hunks;
+  return files.map(({ newFileText, ...file }) =>
+    newFileText !== undefined && file.hunks.length === 1 ? { ...file, hunks: [{ oldText: null, newText: newFileText }] } : file,
+  );
+}
+
+/** The path in a `---` or `+++` header, without git's quotes or a trailing timestamp. */
+function headerPath(line: string): string {
+  const raw = line.slice(4).replace(/\t.*$/, "");
+  if (raw.length >= 2 && raw.startsWith('"') && raw.endsWith('"')) return unquoteGitPath(raw.slice(1, -1));
+  return raw;
+}
+
+const GIT_ESCAPES: Record<string, number> = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 34, "\\": 92 };
+
+/** Decodes git's C-style quoting: octal escapes are UTF-8 bytes, as with `core.quotePath`. */
+function unquoteGitPath(quoted: string): string {
+  const bytes: number[] = [];
+  for (let index = 0; index < quoted.length; index++) {
+    const char = quoted[index]!;
+    if (char !== "\\") {
+      bytes.push(...Buffer.from(char, "utf8"));
+      continue;
+    }
+    const octal = /^[0-7]{3}/.exec(quoted.slice(index + 1));
+    if (octal !== null) {
+      bytes.push(parseInt(octal[0], 8));
+      index += 3;
+    } else {
+      const next = quoted[index + 1] ?? "";
+      bytes.push(GIT_ESCAPES[next] ?? next.charCodeAt(0));
+      index += 1;
+    }
+  }
+  return Buffer.from(bytes).toString("utf8");
+}
+
+/**
+ * Which of an item's files a diff part is about. Git prefixes paths with `a/` and `b/` (Codex
+ * writes `b//Users/...`); without both prefixes the path is taken as written.
+ */
+function matchDiffPath(file: FileDiff, paths: readonly string[], cwd: string): string | undefined {
+  const named = file.newPath !== undefined && file.newPath !== "/dev/null" ? file.newPath : file.oldPath;
+  if (named === undefined || named === "/dev/null") return undefined;
+  // With git's prefixes on both sides, the unprefixed path is the real one; a project folder
+  // named `a` or `b` would otherwise claim the file.
+  const prefixed = (side: string | undefined, prefix: string) => side === "/dev/null" || side?.startsWith(prefix) === true;
+  const gitPrefixes = prefixed(file.oldPath, "a/") && prefixed(file.newPath, "b/") && /^[ab]\//.test(named);
+  const candidates = gitPrefixes ? [named.slice(2), named] : [named];
+  for (const candidate of candidates) {
+    const absolute = absolutePath(cwd, candidate);
+    if (paths.includes(absolute)) return absolute;
+  }
+  return undefined;
+}
+
+/** The hunks of a single-file unified diff (see {@link parseDiff}); [] for anything else. */
+export function diffHunks(diff: string): DiffHunk[] {
+  const files = parseDiff(diff);
+  return files?.length === 1 ? files[0]!.hunks : [];
 }
 
 function describeFileChange(item: T3TurnItem, cwd: string): ToolCallDescriptor | undefined {
@@ -208,12 +290,8 @@ function describeFileChange(item: T3TurnItem, cwd: string): ToolCallDescriptor |
   if (typeof item.oldStr === "string" && typeof item.newStr === "string") {
     content.push({ type: "diff", path: primary, oldText: item.oldStr, newText: item.newStr });
   } else if (typeof item.diffStr === "string" && item.diffStr.length > 0) {
-    const hunks = diffHunks(item.diffStr);
-    if (hunks.length > 0 && paths.length === 1) {
-      for (const hunk of hunks) content.push({ type: "diff", path: primary, oldText: hunk.oldText, newText: hunk.newText });
-    } else {
-      content.push(textContent(item.diffStr));
-    }
+    const diffs = fileDiffContent(item.diffStr, paths, cwd);
+    content.push(...(diffs ?? [textContent(item.diffStr)]));
   }
   return {
     toolCallId: toolCallIdFor(item),
@@ -224,6 +302,23 @@ function describeFileChange(item: T3TurnItem, cwd: string): ToolCallDescriptor |
     locations: paths.map((path) => ({ path })),
     rawInput: { changes: item.changes ?? [], fileName: item.fileName },
   };
+}
+
+/**
+ * Diff cards for each file in a diff, or undefined when any part can't be tied to one of the
+ * item's files or has no hunks, so the caller shows the raw diff instead of a partial picture.
+ * A single-file diff belongs to the item's only file whatever its headers say.
+ */
+function fileDiffContent(diff: string, paths: readonly string[], cwd: string): acp.ToolCallContent[] | undefined {
+  const files = parseDiff(diff);
+  if (files === undefined || files.length === 0) return undefined;
+  const content: acp.ToolCallContent[] = [];
+  for (const file of files) {
+    const filePath = files.length === 1 && paths.length === 1 ? paths[0] : matchDiffPath(file, paths, cwd);
+    if (filePath === undefined || file.hunks.length === 0) return undefined;
+    for (const hunk of file.hunks) content.push({ type: "diff", path: filePath, oldText: hunk.oldText, newText: hunk.newText });
+  }
+  return content;
 }
 
 /** The provider's own id for the tool use behind an item; an approval and the command it gates share it. */
