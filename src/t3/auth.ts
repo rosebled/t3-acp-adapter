@@ -48,19 +48,24 @@ export function resolveCliPath(explicit?: string): string {
 
 /**
  * On Windows, Node can't run a `.cmd`/`.bat` file (or find one on PATH) without a shell, so the
- * command line goes through cmd.exe with each part quoted. Elsewhere the CLI runs directly.
+ * command line goes to cmd.exe as one verbatim argument with each part quoted. Elsewhere the CLI
+ * runs directly.
  */
 export function cliInvocation(
   cliPath: string,
   args: ReadonlyArray<string>,
   platform: NodeJS.Platform = process.platform,
-): { file: string; args: string[]; shell: boolean } {
-  if (platform !== "win32" || /\.exe$/i.test(cliPath)) return { file: cliPath, args: [...args], shell: false };
+  comSpec: string = process.env.ComSpec ?? "cmd.exe",
+): { file: string; args: string[]; windowsVerbatimArguments: boolean } {
+  if (platform !== "win32" || /\.exe$/i.test(cliPath)) {
+    return { file: cliPath, args: [...args], windowsVerbatimArguments: false };
+  }
   const quote = (part: string): string => {
     if (/["%^&|<>!\r\n]/.test(part)) throw new AuthError(`Can't pass ${JSON.stringify(part)} to cmd.exe safely.`);
-    return /[\s]/.test(part) || part.length === 0 ? `"${part}"` : part;
+    return /\s/.test(part) || part.length === 0 ? `"${part}"` : part;
   };
-  return { file: quote(cliPath), args: args.map(quote), shell: true };
+  const line = [cliPath, ...args].map(quote).join(" ");
+  return { file: comSpec, args: ["/d", "/s", "/c", `"${line}"`], windowsVerbatimArguments: true };
 }
 
 export function resolveCredentialsPath(): string {
@@ -249,7 +254,11 @@ export class ServerAuth {
     let stdout: string;
     try {
       const run = cliInvocation(this.cliPath, args);
-      const result = await execFileAsync(run.file, run.args, { maxBuffer: 1024 * 1024, timeout: 30_000, shell: run.shell });
+      const result = await execFileAsync(run.file, run.args, {
+        maxBuffer: 1024 * 1024,
+        timeout: 30_000,
+        windowsVerbatimArguments: run.windowsVerbatimArguments,
+      });
       stdout = result.stdout;
     } catch (error) {
       const stderr = typeof error === "object" && error !== null && "stderr" in error ? String(error.stderr) : "";
