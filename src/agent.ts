@@ -234,6 +234,11 @@ interface SessionState {
   creatingThread: Promise<string> | undefined;
   readonly cwd: string;
   readonly project: T3Project;
+  /**
+   * The folder the thread runs in: the project's root, or the editor's folder when it is a subfolder of
+   * the project (a repo inside a project that spans several), sent to T3 as the thread's worktreePath.
+   */
+  folder: string;
   /** The model, effort and approval mode the editor's menus show and the thread runs with. */
   selection: ModelSelection;
   runtimeMode: string;
@@ -302,6 +307,12 @@ interface SessionState {
   watchGeneration: number;
 }
 
+/** The folder a new thread for `cwd` runs in: the project's root when `cwd` is that root, else `cwd` itself. */
+async function threadFolder(cwd: string, project: T3Project): Promise<string> {
+  const folder = await canonicalPath(cwd);
+  return folder === (await canonicalPath(project.workspaceRoot)) ? project.workspaceRoot : folder;
+}
+
 function createSessionState(
   sessionId: string,
   cwd: string,
@@ -327,6 +338,7 @@ function createSessionState(
     creatingThread: undefined,
     cwd,
     project,
+    folder: project.workspaceRoot,
     selection: current.selection,
     runtimeMode: current.runtimeMode,
     providers,
@@ -621,6 +633,7 @@ export class T3AcpAgent {
         ? defaults
         : { selection: threadSelection ?? defaults.selection, runtimeMode: threadMode ?? defaults.runtimeMode };
     const session = createSessionState(sessionId, cwd, project, client, current, providers);
+    session.folder = thread === undefined ? await threadFolder(cwd, project) : (thread.worktreePath ?? project.workspaceRoot);
     session.threadId = thread?.id;
     session.title = thread?.title;
     session.applied = thread === undefined ? undefined : { selection: current.selection, runtimeMode: current.runtimeMode };
@@ -772,7 +785,7 @@ export class T3AcpAgent {
           return {
             sessionId: thread.id,
             // Listed under the folder asked about, so the editor files it with that workspace.
-            cwd: params.cwd ?? projectsById.get(thread.projectId)?.workspaceRoot ?? "",
+            cwd: params.cwd ?? thread.worktreePath ?? projectsById.get(thread.projectId)?.workspaceRoot ?? "",
             title: thread.title,
             ...(activity === "" ? {} : { updatedAt: activity }),
           };
@@ -1033,7 +1046,7 @@ export class T3AcpAgent {
   private syncCommands(session: SessionState): void {
     if (session.closed || session.subagent !== undefined) return;
     const instanceId = session.selection.instanceId;
-    const cwd = session.project.workspaceRoot;
+    const cwd = session.folder;
     const key = `${instanceId}\0${cwd}`;
     if (key === session.commandsKey) return;
     session.commandsKey = key;
@@ -1205,6 +1218,7 @@ export class T3AcpAgent {
       modelSelection: created.selection,
       runtimeMode: created.runtimeMode,
       interactionMode: "default",
+      ...(session.folder === session.project.workspaceRoot ? {} : { worktreePath: session.folder }),
     });
     // The editor may have gone away while the thread was being created.
     if (this.closed || session.closed) throw new acp.RequestError(-32603, "The adapter is shutting down.");
@@ -1492,6 +1506,11 @@ export class T3AcpAgent {
     if (session.history === "absorb") session.muted = true;
     // After a reconnect, changes made in T3 while cut off arrive only in the snapshot.
     this.syncThreadSettings(session, projection.thread);
+    // The folder the thread really runs in, such as a subagent's own worktree; relative tool paths resolve against it.
+    if (isObject(projection.thread) && "worktreePath" in projection.thread) {
+      const worktreePath = projection.thread.worktreePath;
+      session.folder = typeof worktreePath === "string" && worktreePath !== "" ? worktreePath : session.project.workspaceRoot;
+    }
     // A subagent's editor thread starts untitled, so its title goes out with its history too.
     this.trackTitle(session, projection.thread, session.history === undefined || session.subagent !== undefined);
     const runs = Array.isArray(projection.runs) ? projection.runs : [];
@@ -2018,7 +2037,7 @@ export class T3AcpAgent {
 
   private sendTool(session: SessionState, view: TurnView, item: T3TurnItem): void {
     const questionForms = this.acceptsForms && !(typeof item.requestId === "string" && session.questionsLeftToT3.has(item.requestId));
-    const described = describeToolItem(item, session.cwd, { questionForms });
+    const described = describeToolItem(item, session.folder, { questionForms });
     if (described === undefined) {
       if (typeof item.type === "string") debug(`ignored unsupported turn item ${item.type}`);
       return;
@@ -2112,7 +2131,7 @@ export class T3AcpAgent {
     // A run T3 started on its own has no editor turn: the prompt shows on its card, and if the editor
     // drops it unanswered, the approval stays open in T3 instead of being declined.
 
-    const descriptor = describeToolItem(item, session.cwd);
+    const descriptor = describeToolItem(item, session.folder);
     if (descriptor === undefined) return;
     const toolCallId = this.resolveToolCallId(session, item, descriptor.toolCallId);
     const key = nativeItemKey(item);
@@ -2196,7 +2215,7 @@ export class T3AcpAgent {
     const begun = this.beginRequest(session, view, item);
     if (begun === undefined) return;
     const { requestId, state, withdraw } = begun;
-    const described = describeToolItem(item, session.cwd, { questionForms: true });
+    const described = describeToolItem(item, session.folder, { questionForms: true });
     const cardId = described === undefined ? undefined : this.resolveToolCallId(session, item, described.toolCallId);
     const toolCallId = cardId !== undefined && view.toolStates.has(cardId) ? cardId : undefined;
     // The card must reach the editor before the form that points at it.
@@ -2313,6 +2332,7 @@ export class T3AcpAgent {
       this.closeSessionState(existing, "The subagent moved to another session.");
     }
     const child = createSessionState(childThreadId, parent.cwd, parent.project, parent.client, { selection: parent.selection, runtimeMode: parent.runtimeMode }, parent.providers);
+    child.folder = parent.folder;
     child.threadId = childThreadId;
     child.history = "replay";
     child.subagent = {

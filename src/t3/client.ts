@@ -79,6 +79,8 @@ export interface ThreadCreateInput {
   readonly modelSelection: ModelSelection;
   readonly runtimeMode: string;
   readonly interactionMode: string;
+  /** The folder the thread runs in when it isn't the project's root. */
+  readonly worktreePath?: string;
 }
 
 export type RuntimeMode = "approval-required" | "auto-accept-edits" | "auto" | "full-access";
@@ -191,7 +193,7 @@ export class T3Client {
       runtimeMode: input.runtimeMode,
       interactionMode: input.interactionMode,
       branch: null,
-      worktreePath: null,
+      worktreePath: input.worktreePath ?? null,
       createdBy: "user",
       creationSource: "web",
     });

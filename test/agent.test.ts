@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -736,6 +736,21 @@ test("a cancel pending when a reconnect snapshot shows the run already finished 
   assert.deepEqual(fake.cancelledQueued, []);
 });
 
+test("a session in a subfolder of the project runs its thread in that folder", async () => {
+  const fake = new FakeT3();
+  const repo = path.join(fake.workspace, "repo");
+  mkdirSync(repo);
+  await withAgent(fake, async (context) => {
+    const atRoot = await context.request(acp.methods.agent.session.new, { cwd: fake.workspace, mcpServers: [] });
+    await startThread(context, fake, atRoot.sessionId);
+    assert.equal(fake.created[0]?.worktreePath, undefined, "the project's root needs no worktreePath");
+    const inRepo = await context.request(acp.methods.agent.session.new, { cwd: repo, mcpServers: [] });
+    await startThread(context, fake, inRepo.sessionId);
+    assert.equal(fake.created[1]?.projectId, "project-1");
+    assert.equal(fake.created[1]?.worktreePath, realpathSync(repo));
+  });
+});
+
 test("a new session uses the project's default model from T3's project settings", async () => {
   const fake = new FakeT3();
   fake.projectDefault = { instanceId: "old", model: "old-model" };
@@ -1456,6 +1471,18 @@ test("session/list shows the project's listed threads, newest first, in pages", 
 
     const elsewhere = await context.request(acp.methods.agent.session.list, { cwd: os.tmpdir() });
     assert.deepEqual(elsewhere.sessions, []);
+  });
+});
+
+test("session/list without a folder lists a thread under the folder it runs in", async () => {
+  const fake = new FakeT3();
+  const repo = path.join(fake.workspace, "repo");
+  fake.shellThreads = [shellThread("in-repo", { worktreePath: repo }), shellThread("at-root", { latestUserMessageAt: "2026-01-01T00:00:00.000Z" })];
+  await withAgent(fake, async (context) => {
+    const listed = await context.request(acp.methods.agent.session.list, {});
+    const cwds = Object.fromEntries(listed.sessions.map((session) => [session.sessionId, session.cwd]));
+    assert.equal(cwds["in-repo"], repo);
+    assert.equal(cwds["at-root"], fake.workspace);
   });
 });
 
