@@ -367,8 +367,8 @@ test("an approval that arrives before its command still ends up as one card", as
     const last = editor.updates.filter((update) => update.sessionUpdate === "tool_call_update").at(-1) as acp.ToolCallUpdate;
     assert.equal(last.status, "failed");
     assert.equal(last.title, "make", "the command's own title replaces the approval's");
-    const contentUpdate = editor.updates.filter((update) => update.sessionUpdate === "tool_call_update" && (update as acp.ToolCallUpdate).content !== undefined).at(-1) as acp.ToolCallUpdate;
-    assert.deepEqual(contentUpdate.content, [], "the approval prompt text is cleared from the card");
+    const shown = editor.updates.flatMap((update) => (update as acp.ToolCallUpdate).content ?? []);
+    assert.ok(!JSON.stringify(shown).includes("Allow running make?"), "the approval prompt never shows as the command's output");
     assert.deepEqual(fake.responses, [{ requestId: "req-2", decision: "decline" }]);
   });
 });

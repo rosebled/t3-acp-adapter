@@ -54,6 +54,10 @@ test("a command that never ran is a failed plain card, and an empty output is le
   );
   assert.equal(declined?.kind, "other");
   assert.equal(declined?.status, "failed");
+  assert.equal(declined?.kind, "other");
+  const bare = describeToolItem({ id: "ap4", type: "approval_request", status: "waiting", requestId: "r4", requestKind: "command" }, cwd);
+  assert.equal(bare?.title, "Run a command");
+  assert.equal((bare?.rawInput as { command?: string }).command, "");
   assert.equal(declined?.title, "Not run: rm -rf build");
   const pending = describeToolItem({ id: "c3", type: "command_execution", status: "running", input: "make" }, cwd);
   assert.equal(pending?.rawOutput, undefined);
@@ -99,6 +103,28 @@ test("maps searches and dynamic tools", () => {
   const dynamic = describeToolItem({ id: "d1", type: "dynamic_tool", status: "completed", toolName: "mcp.tool", input: { a: 1 }, output: { b: 2 } }, cwd);
   assert.equal(dynamic?.kind, "other");
   assert.equal(dynamic?.title, "mcp.tool");
+  const mcp = describeToolItem({ id: "d2", type: "dynamic_tool", status: "completed", toolName: "mcp__t3-code__t3_background_wait" }, cwd);
+  assert.equal(mcp?.title, "t3-code - t3_background_wait (MCP)");
+  const titled = describeToolItem({ id: "d3", type: "dynamic_tool", status: "completed", toolName: "mcp__t3-code__t3_thread_list", title: "mcp__t3-code__t3_thread_list" }, cwd);
+  assert.equal(titled?.title, "t3-code - t3_thread_list (MCP)");
+});
+
+test("puts a command approval's command in the title, not the content", () => {
+  const command = `echo "SRC: $(find src -type f -name '*.ts' | wc -l)"; echo "TEST: $(find test -type f -name '*.ts' | wc -l)"; find src test -type f -name '*.ts' | sort`;
+  const tool = describeToolItem({ id: "ap2", type: "approval_request", status: "waiting", requestId: "r2", requestKind: "command", prompt: command }, cwd);
+  assert.equal(tool?.kind, "execute");
+  assert.equal(tool?.title, command, "the whole command, not cut at the first line's limit");
+  assert.equal(tool?.content, undefined, "editors would show the command again as output");
+  assert.deepEqual(tool?.rawInput, { command, requestKind: "command", requestId: "r2" });
+  const declined = describeToolItem({ id: "ap2", type: "approval_request", status: "cancelled", requestId: "r2", requestKind: "command", prompt: "make" }, cwd);
+  assert.equal(declined?.title, "Not run: make");
+  assert.equal(declined?.status, "failed");
+  assert.equal(declined?.kind, "other");
+  const bare = describeToolItem({ id: "ap4", type: "approval_request", status: "waiting", requestId: "r4", requestKind: "command" }, cwd);
+  assert.equal(bare?.title, "Run a command");
+  assert.equal((bare?.rawInput as { command?: string }).command, "");
+  const edit = describeToolItem({ id: "ap3", type: "approval_request", status: "waiting", requestId: "r3", requestKind: "file-change", prompt: "Edit a.md" }, cwd);
+  assert.equal(edit?.content?.length, 1, "other approvals keep their prompt as content");
 });
 
 test("leaves assistant text out of tool calls", () => {

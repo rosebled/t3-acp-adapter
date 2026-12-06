@@ -112,6 +112,12 @@ export function toolStatus(status: string | undefined): acp.ToolCallStatus {
   }
 }
 
+/** Claude's MCP tool names (`mcp__<server>__<tool>`) as Claude Code shows them; other names as given. */
+export function toolDisplayName(name: string): string {
+  const match = /^mcp__(.+?)__(.+)$/.exec(name);
+  return match === null ? name : `${match[1]} - ${match[2]} (MCP)`;
+}
+
 export function firstLine(text: string): string {
   const line = text.split(/\r?\n/, 1)[0]?.trim() ?? "";
   return line.length > 120 ? `${line.slice(0, 117)}…` : line;
@@ -396,7 +402,7 @@ export function describeToolItem(item: T3TurnItem, cwd: string, options: Describ
       const output = item.output;
       return {
         toolCallId: toolCallIdFor(item),
-        title: item.title ?? item.toolName ?? "Tool call",
+        title: toolDisplayName(item.title ?? item.toolName ?? "Tool call"),
         kind: "other",
         status: toolStatus(item.status),
         ...(output === undefined ? {} : { content: [textContent(typeof output === "string" ? output : JSON.stringify(output, null, 2))] }),
@@ -421,9 +427,28 @@ export function describeToolItem(item: T3TurnItem, cwd: string, options: Describ
     }
     case "approval_request": {
       const requestId = item.requestId;
+      const toolCallId = `approval:${requestId ?? item.id ?? "request"}`;
+      // Editors draw a command card's title as the command and its content as output, so the whole
+      // command goes in the title and nothing in the content until it has run.
+      if (item.requestKind === "command") {
+        const command = (item.prompt ?? item.reason ?? "").trim();
+        const status = toolStatus(item.status);
+        const title = command.length > 0 ? truncate(command) : "Run a command";
+        // Declined or cancelled: editors draw a failed command card as one that ran.
+        if (status === "failed") {
+          return { toolCallId, title: `Not run: ${title}`, kind: "other", status, rawInput: { command, requestKind: item.requestKind, requestId } };
+        }
+        return {
+          toolCallId,
+          title,
+          kind: "execute",
+          status,
+          rawInput: { command, requestKind: item.requestKind, requestId },
+        };
+      }
       const text = item.prompt ?? item.reason ?? "The agent needs permission to continue.";
       return {
-        toolCallId: `approval:${requestId ?? item.id ?? "request"}`,
+        toolCallId,
         title: firstLine(text) || "Approval required",
         kind: approvalKind(item.requestKind),
         status: toolStatus(item.status),
