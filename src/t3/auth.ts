@@ -55,7 +55,7 @@ export function cliInvocation(
   cliPath: string,
   args: ReadonlyArray<string>,
   platform: NodeJS.Platform = process.platform,
-  comSpec: string = process.env.ComSpec ?? "cmd.exe",
+  comSpec: string = process.env.ComSpec || "cmd.exe",
 ): { file: string; args: string[]; windowsVerbatimArguments: boolean } {
   if (platform !== "win32" || /\.exe$/i.test(cliPath)) {
     return { file: cliPath, args: [...args], windowsVerbatimArguments: false };
