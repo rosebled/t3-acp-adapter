@@ -97,6 +97,11 @@ class FakeT3 {
         await this.onThreadCommand(command);
         this.threadCommands.push(command);
       },
+      setThreadTitle: async (threadId: string, title: string) => {
+        const command = { type: "title", threadId, title };
+        await this.onThreadCommand(command);
+        this.threadCommands.push(command);
+      },
       createThread: async (input: Record<string, unknown>) => {
         this.created.push(input);
         await this.createThreadGate;
@@ -234,7 +239,7 @@ interface Editor {
 async function withAgent(
   fake: FakeT3,
   body: (context: acp.ClientContext, editor: Editor, agent: T3AcpAgent) => Promise<void>,
-  options: { reconnectGraceMs?: number; ignoreReplayedChoicesMs?: number; subagents?: boolean; forms?: boolean } = {},
+  options: { reconnectGraceMs?: number; ignoreReplayedChoicesMs?: number; titleSettleMs?: number; subagents?: boolean; forms?: boolean } = {},
 ): Promise<void> {
   const { subagents, forms, ...agentOptions } = options;
   const agent = new T3AcpAgent({ ignoreReplayedChoicesMs: 0, ...agentOptions }, fake.api());
@@ -1412,6 +1417,7 @@ test("the editor is told the adapter can list, load, resume and close sessions",
       assert.ok(response.agentCapabilities?.sessionCapabilities?.list);
       assert.ok(response.agentCapabilities?.sessionCapabilities?.resume);
       assert.ok(response.agentCapabilities?.sessionCapabilities?.close);
+      assert.ok((response.agentCapabilities?.sessionCapabilities as { title?: unknown } | undefined)?.title, "the editor may rename sessions");
     });
   } finally {
     agent.close();
@@ -1549,6 +1555,301 @@ test("T3's title for the thread reaches the editor, but not the placeholder it w
     await waitFor(() => editor.updates.some((update) => update.sessionUpdate === "session_info_update"));
     const infos = editor.updates.filter((update) => update.sessionUpdate === "session_info_update");
     assert.deepEqual(infos, [{ sessionUpdate: "session_info_update", title: "Fix the flaky test", updatedAt: "2026-12-04T00:00:00.000Z" }]);
+  });
+});
+
+/** session/set_title is unstable in ACP, so the stable client's types don't list it. */
+function setTitle(context: acp.ClientContext, sessionId: string, title: string): Promise<{ title: string }> {
+  return (context.request as unknown as (method: string, params: unknown) => Promise<{ title: string }>)("session/set_title", { sessionId, title });
+}
+
+test("renaming a session in the editor renames its T3 thread, and T3's echo isn't sent back", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context, editor) => {
+    const sessionId = await newSession(context, fake);
+    await startThread(context, fake, sessionId);
+    const response = await setTitle(context, sessionId, "  Fix   the flaky test ");
+    assert.equal(response.title, "Fix the flaky test");
+    assert.deepEqual(fake.threadCommands, [{ type: "title", threadId: THREAD, title: "Fix the flaky test" }]);
+    fake.emit({ type: "thread.metadata-updated", payload: { id: THREAD, title: "Fix the flaky test" } });
+    fake.emit({ type: "thread.metadata-updated", payload: { id: THREAD, title: "Renamed in T3" } });
+    await waitFor(() => editor.updates.some((update) => update.sessionUpdate === "session_info_update"));
+    const infos = editor.updates.filter((update) => update.sessionUpdate === "session_info_update");
+    assert.deepEqual(infos, [{ sessionUpdate: "session_info_update", title: "Renamed in T3" }]);
+  });
+});
+
+test("a session renamed before its first prompt creates its T3 thread with that name, kept from T3's titling", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context) => {
+    const sessionId = await newSession(context, fake);
+    assert.equal((await setTitle(context, sessionId, "Release notes")).title, "Release notes");
+    assert.equal(fake.created.length, 0, "no empty T3 thread for a rename");
+    assert.deepEqual(fake.threadCommands, []);
+    await startThread(context, fake, sessionId);
+    assert.equal(fake.created.length, 1);
+    assert.equal(fake.created[0]!.title, "Release notes");
+    assert.equal(fake.created[0]!.titleRenamed, true);
+  });
+});
+
+test("a session never renamed creates its thread with the placeholder T3 may replace", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context) => {
+    const sessionId = await newSession(context, fake);
+    await startThread(context, fake, sessionId);
+    assert.equal(fake.created[0]!.title, path.basename(fake.workspace));
+    assert.equal(fake.created[0]!.titleRenamed, undefined);
+  });
+});
+
+test("a rename while the thread is being created goes to the thread once it exists", async () => {
+  const fake = new FakeT3();
+  const creating = gate();
+  fake.createThreadGate = creating.promise;
+  await withAgent(fake, async (context) => {
+    const sessionId = await newSession(context, fake);
+    const started = startThread(context, fake, sessionId);
+    await waitFor(() => fake.created.length === 1);
+    const renamed = setTitle(context, sessionId, "Late name");
+    creating.release();
+    assert.equal((await renamed).title, "Late name");
+    await started;
+    assert.deepEqual(fake.threadCommands, [{ type: "title", threadId: THREAD, title: "Late name" }]);
+  });
+});
+
+test("T3's echo of a rename is not sent back even when it arrives before T3's reply", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context, editor) => {
+    const sessionId = await newSession(context, fake);
+    await startThread(context, fake, sessionId);
+    fake.onThreadCommand = (command) => {
+      if (command.type === "title") fake.emit({ type: "thread.metadata-updated", payload: { id: THREAD, title: command.title } });
+    };
+    await setTitle(context, sessionId, "Early echo");
+    fake.emit({ type: "thread.metadata-updated", payload: { id: THREAD, title: "Later T3 rename" } });
+    await waitFor(() => editor.updates.some((update) => update.sessionUpdate === "session_info_update"));
+    assert.deepEqual(
+      editor.updates.filter((update) => update.sessionUpdate === "session_info_update").map((update) => (update as { title?: string }).title),
+      ["Later T3 rename"],
+    );
+  });
+});
+
+test("renames sent together reach T3 in order, and the older one's late echo doesn't undo the newer", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context, editor) => {
+    const sessionId = await newSession(context, fake);
+    await startThread(context, fake, sessionId);
+    const first = gate();
+    fake.onThreadCommand = async (command) => {
+      if (command.title === "First") await first.promise;
+    };
+    const one = setTitle(context, sessionId, "First");
+    const two = setTitle(context, sessionId, "Second");
+    await waitFor(() => fake.threadCommands.length === 0);
+    first.release();
+    await Promise.all([one, two]);
+    assert.deepEqual(fake.threadCommands.map((command) => command.title), ["First", "Second"]);
+    fake.emit({ type: "thread.metadata-updated", payload: { id: THREAD, title: "First" } });
+    fake.emit({ type: "thread.metadata-updated", payload: { id: THREAD, title: "Second" } });
+    fake.emit({ type: "thread.metadata-updated", payload: { id: THREAD, title: "From T3" } });
+    await waitFor(() => editor.updates.some((update) => update.sessionUpdate === "session_info_update"));
+    assert.deepEqual(
+      editor.updates.filter((update) => update.sessionUpdate === "session_info_update").map((update) => (update as { title?: string }).title),
+      ["From T3"],
+    );
+  });
+});
+
+test("a snapshot taken before a rename doesn't put the placeholder back in the editor", async () => {
+  const fake = new FakeT3();
+  fake.holdSnapshot = true;
+  await withAgent(fake, async (context, editor) => {
+    const sessionId = await newSession(context, fake);
+    const started = startThread(context, fake, sessionId);
+    await waitFor(() => fake.subscriptions.length === 1);
+    await setTitle(context, sessionId, "Named early");
+    fake.live.onValues([{ kind: "snapshot", projection: { runs: [], turnItems: [], thread: { id: THREAD, title: path.basename(fake.workspace) } } }]);
+    fake.emit({ type: "thread.metadata-updated", payload: { id: THREAD, title: "Named early" } });
+    fake.emit({ type: "run.created", payload: { id: "run-start", userMessageId: fake.dispatched[0]?.messageId, status: "completed" } });
+    await started;
+    assert.deepEqual(editor.updates.filter((update) => update.sessionUpdate === "session_info_update"), []);
+  });
+});
+
+test("a listed session the editor hasn't opened is renamed in T3; a subagent's or unknown one is refused", async () => {
+  const fake = new FakeT3();
+  fake.shellThreads = [shellThread("t-1"), { ...shellThread("t-2"), archivedAt: "2026-12-01T00:00:00.000Z" }];
+  await withAgent(fake, async (context) => {
+    assert.equal((await setTitle(context, "t-1", "From the sidebar")).title, "From the sidebar");
+    assert.deepEqual(fake.threadCommands, [{ type: "title", threadId: "t-1", title: "From the sidebar" }]);
+    await assert.rejects(setTitle(context, "t-2", "Archived"), (error: { code?: number }) => error.code === -32002);
+    await assert.rejects(setTitle(context, "missing", "Name"), (error: { code?: number }) => error.code === -32002);
+  });
+});
+
+test("if a rename's echo never matches, T3's latest title reaches the editor after a while", async () => {
+  const fake = new FakeT3();
+  await withAgent(
+    fake,
+    async (context, editor) => {
+      const sessionId = await newSession(context, fake);
+      await startThread(context, fake, sessionId);
+      await setTitle(context, sessionId, "A very long name");
+      // T3 stored it differently, so the exact echo never comes.
+      fake.emit({ type: "thread.metadata-updated", payload: { id: THREAD, title: "A very long" } });
+      assert.deepEqual(editor.updates.filter((update) => update.sessionUpdate === "session_info_update"), []);
+      await waitFor(() => editor.updates.some((update) => update.sessionUpdate === "session_info_update"));
+      assert.deepEqual(
+        editor.updates.filter((update) => update.sessionUpdate === "session_info_update").map((update) => (update as { title?: string }).title),
+        ["A very long"],
+      );
+      fake.emit({ type: "thread.metadata-updated", payload: { id: THREAD, title: "Renamed in T3" } });
+      await waitFor(() => editor.updates.filter((update) => update.sessionUpdate === "session_info_update").length === 2);
+    },
+    { titleSettleMs: 30 },
+  );
+});
+
+test("a rename while a loaded session's snapshot is on its way isn't stuck waiting for an echo", async () => {
+  const fake = new FakeT3();
+  fake.shellThreads = [shellThread("t-1")];
+  fake.holdSnapshot = true;
+  await withAgent(fake, async (context, editor) => {
+    const loading = context.request(acp.methods.agent.session.load, { sessionId: "t-1", cwd: fake.workspace, mcpServers: [] });
+    await waitFor(() => fake.subscriptions.length === 1);
+    await setTitle(context, "t-1", "New");
+    // T3 applied the rename before taking the snapshot, so no separate echo follows.
+    fake.live.onValues([{ kind: "snapshot", projection: { runs: [], turnItems: [], thread: { id: "t-1", title: "New" } } }]);
+    await loading;
+    fake.live.onValues([{ kind: "event", event: { type: "thread.metadata-updated", payload: { id: "t-1", title: "From T3" } } }]);
+    await waitFor(() => editor.updates.some((update) => update.sessionUpdate === "session_info_update"));
+    assert.deepEqual(
+      editor.updates.filter((update) => update.sessionUpdate === "session_info_update").map((update) => (update as { title?: string }).title),
+      ["From T3"],
+    );
+  });
+});
+
+test("a T3 rename seen while an editor rename fails reaches the editor", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context, editor) => {
+    const sessionId = await newSession(context, fake);
+    await startThread(context, fake, sessionId);
+    fake.onThreadCommand = (command) => {
+      if (command.type !== "title") return;
+      fake.emit({ type: "thread.metadata-updated", payload: { id: THREAD, title: "Renamed in T3" } });
+      throw new Error("refused");
+    };
+    await assert.rejects(setTitle(context, sessionId, "Mine"), /refused/);
+    assert.deepEqual(
+      editor.updates.filter((update) => update.sessionUpdate === "session_info_update").map((update) => (update as { title?: string }).title),
+      ["Renamed in T3"],
+    );
+  });
+});
+
+test("a title T3 sent before a newer rename isn't adopted when that rename's wait runs out", async () => {
+  const fake = new FakeT3();
+  await withAgent(
+    fake,
+    async (context, editor) => {
+      const sessionId = await newSession(context, fake);
+      await startThread(context, fake, sessionId);
+      await setTitle(context, sessionId, "First");
+      fake.emit({ type: "thread.metadata-updated", payload: { id: THREAD, title: "Stale" } });
+      await setTitle(context, sessionId, "Second");
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      assert.deepEqual(editor.updates.filter((update) => update.sessionUpdate === "session_info_update"), []);
+    },
+    { titleSettleMs: 30 },
+  );
+});
+
+test("an earlier rename's wait running out doesn't cut short a newer rename in flight", async () => {
+  const fake = new FakeT3();
+  await withAgent(
+    fake,
+    async (context, editor) => {
+      const sessionId = await newSession(context, fake);
+      await startThread(context, fake, sessionId);
+      await setTitle(context, sessionId, "First");
+      const slow = gate();
+      let secondSent = false;
+      fake.onThreadCommand = async (command) => {
+        if (command.title !== "Second") return;
+        secondSent = true;
+        await slow.promise;
+      };
+      const second = setTitle(context, sessionId, "Second");
+      await waitFor(() => secondSent);
+      fake.emit({ type: "thread.metadata-updated", payload: { id: THREAD, title: "Stale" } });
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      assert.deepEqual(editor.updates.filter((update) => update.sessionUpdate === "session_info_update"), []);
+      slow.release();
+      await second;
+      fake.emit({ type: "thread.metadata-updated", payload: { id: THREAD, title: "Second" } });
+      fake.emit({ type: "thread.metadata-updated", payload: { id: THREAD, title: "From T3" } });
+      await waitFor(() => editor.updates.some((update) => update.sessionUpdate === "session_info_update"));
+      assert.deepEqual(
+        editor.updates.filter((update) => update.sessionUpdate === "session_info_update").map((update) => (update as { title?: string }).title),
+        ["From T3"],
+      );
+    },
+    { titleSettleMs: 30 },
+  );
+});
+
+test("a newer rename failing gives back what T3 said while an earlier rename waits", async () => {
+  const fake = new FakeT3();
+  await withAgent(
+    fake,
+    async (context, editor) => {
+      const sessionId = await newSession(context, fake);
+      await startThread(context, fake, sessionId);
+      await setTitle(context, sessionId, "First");
+      fake.emit({ type: "thread.metadata-updated", payload: { id: THREAD, title: "Renamed in T3" } });
+      fake.onThreadCommand = () => {
+        throw new Error("refused");
+      };
+      await assert.rejects(setTitle(context, sessionId, "Second"), /refused/);
+      await waitFor(() => editor.updates.some((update) => update.sessionUpdate === "session_info_update"));
+      assert.deepEqual(
+        editor.updates.filter((update) => update.sessionUpdate === "session_info_update").map((update) => (update as { title?: string }).title),
+        ["Renamed in T3"],
+      );
+    },
+    { titleSettleMs: 30 },
+  );
+});
+
+test("a thread whose project was deleted can't be renamed", async () => {
+  const fake = new FakeT3();
+  fake.shellThreads = [shellThread("t-1")];
+  fake.projectDeletedAt = "2026-12-01T00:00:00.000Z";
+  await withAgent(fake, async (context) => {
+    await assert.rejects(setTitle(context, "t-1", "Name"), (error: { code?: number }) => error.code === -32002);
+    assert.deepEqual(fake.threadCommands, []);
+  });
+});
+
+test("an empty title, an unknown session and a rename T3 refuses are errors", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context) => {
+    const sessionId = await newSession(context, fake);
+    await assert.rejects(setTitle(context, sessionId, "   "), /empty/);
+    await assert.rejects(setTitle(context, "nope", "Name"), /Unknown session/);
+    await assert.rejects(
+      (context.request as unknown as (method: string, params: unknown) => Promise<unknown>)("session/set_title", { sessionId }),
+      (error: { code?: number }) => error.code === -32602,
+    );
+    await startThread(context, fake, sessionId);
+    fake.onThreadCommand = () => {
+      throw new Error("thread is archived");
+    };
+    await assert.rejects(setTitle(context, sessionId, "Name"), /thread is archived/);
   });
 });
 
@@ -2738,4 +3039,21 @@ test("a list T3 is still building is fetched again, and isn't kept for other ses
     assert.equal(fake.catalogCalls.length, calls + 1, "fetched at once, not after the retry delay");
     assert.deepEqual(commandsOf(editor)[1], ["compact", "review"]);
   });
+});
+
+test("a subagent's own view can't be renamed; its card follows the parent", async () => {
+  const fake = new FakeT3();
+  fake.otherThreads.set(CHILD, { runs: [{ id: "child-run", status: "running" }], turnItems: [], thread: { id: CHILD, title: "Docs check" } });
+  await withAgent(
+    fake,
+    async (context, editor) => {
+      const sessionId = await newSession(context, fake);
+      runOnDispatch(fake, "run-1", () => fake.item("run-1", subagentItem("running")));
+      void prompt(context, sessionId, "delegate it").catch(() => undefined);
+      await waitFor(() => updatesFor(editor, sessionId).some((update) => update.sessionUpdate === "subagent_update"));
+      await assert.rejects(setTitle(context, CHILD, "Custom"), (error: { code?: number }) => error.code === -32602);
+      assert.ok(!fake.threadCommands.some((command) => command.type === "title"));
+    },
+    { subagents: true },
+  );
 });

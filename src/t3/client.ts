@@ -74,6 +74,8 @@ export interface ThreadCreateInput {
   readonly threadId?: string;
   readonly projectId: string;
   readonly title: string;
+  /** The title was chosen by a person, so T3 must not replace it with a generated one. */
+  readonly titleRenamed?: boolean;
   readonly modelSelection: ModelSelection;
   readonly runtimeMode: string;
   readonly interactionMode: string;
@@ -184,6 +186,7 @@ export class T3Client {
       threadId,
       projectId: input.projectId,
       title: input.title,
+      ...(input.titleRenamed === true ? { titleRenamed: true } : {}),
       modelSelection: input.modelSelection,
       runtimeMode: input.runtimeMode,
       interactionMode: input.interactionMode,
@@ -321,6 +324,11 @@ export class T3Client {
     const result = await this.rpc<{ providers?: unknown }>("server.refreshProviders", { instanceId, cwd });
     const providers = Array.isArray(result?.providers) ? (result.providers as Array<{ instanceId?: unknown } & T3ProviderCatalog>) : [];
     return providers.find((provider) => provider.instanceId === instanceId);
+  }
+
+  /** Renames the thread as T3's own rename does, which also stops T3 generating a title for it. */
+  async setThreadTitle(threadId: string, title: string): Promise<void> {
+    await this.dispatch({ type: "thread.metadata.update", commandId: randomUUID(), threadId, title });
   }
 
   async archiveThread(threadId: string): Promise<void> {

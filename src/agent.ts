@@ -3,6 +3,7 @@ import { readFileSync, statSync } from "node:fs";
 import path from "node:path";
 
 import * as acp from "@agentclientprotocol/sdk";
+import type * as acpUnstable from "@agentclientprotocol/sdk/unstable";
 
 import { debug, describeError, info, warn } from "./log.js";
 import { ServerAuth } from "./t3/auth.js";
@@ -58,6 +59,7 @@ export type T3Api = Pick<
   | "config"
   | "setThreadModel"
   | "setThreadRuntimeMode"
+  | "setThreadTitle"
   | "createThread"
   | "subscribeThread"
   | "dispatchMessage"
@@ -117,6 +119,16 @@ interface TurnView {
   /** Full-item fetches still in flight; awaited before the prompt returns. */
   readonly fetches: Set<Promise<void>>;
   readonly fetchedItems: Set<string>;
+}
+
+const SET_TITLE_METHOD = "session/set_title" satisfies typeof acpUnstable.AGENT_METHODS.session_set_title;
+
+/** The stable SDK doesn't know session/set_title yet, so its params are checked here. */
+function parseSetTitle(params: unknown): acpUnstable.SetSessionTitleRequest {
+  if (!isObject(params) || typeof params.sessionId !== "string" || typeof params.title !== "string") {
+    throw new acp.RequestError(-32602, "session/set_title needs a sessionId and a title.");
+  }
+  return { sessionId: params.sessionId, title: params.title };
 }
 
 function sameSelection(left: ModelSelection, right: ModelSelection): boolean {
@@ -188,8 +200,20 @@ interface SessionState {
   readonly sessionId: string;
   /** Created on the first prompt, so a panel the user never types in leaves no empty T3 thread. */
   threadId: string | undefined;
-  /** The thread's title as last told to the editor. */
+  /** The thread's title as last told to the editor, or as the editor set it. */
   title: string | undefined;
+  /** The editor named the session before its T3 thread existed; the thread is created with that name. */
+  titleRenamed: boolean;
+  /** The editor's renames run one at a time. */
+  titleQueue: Promise<void>;
+  /**
+   * Renames sent to T3 whose echo hasn't come back. Until it does, T3's titles are older than the
+   * editor's (a snapshot taken before the rename, an earlier rename's echo) and are not sent back.
+   */
+  awaitedTitles: string[];
+  /** T3's newest title seen while a rename's echo was awaited; adopted if the wait times out. */
+  titleSeenWhileAwaiting: Record<string, unknown> | undefined;
+  titleSettle: NodeJS.Timeout | undefined;
   /**
    * What the first snapshot does with the thread's history: send it to the editor (session/load), or
    * only take it in so later updates to the same items are not sent as new text (session/resume).
@@ -290,6 +314,11 @@ function createSessionState(
     sessionId,
     threadId: undefined,
     title: undefined,
+    titleRenamed: false,
+    titleQueue: Promise.resolve(),
+    awaitedTitles: [],
+    titleSeenWhileAwaiting: undefined,
+    titleSettle: undefined,
     history: undefined,
     muted: false,
     historyViews: [],
@@ -355,9 +384,12 @@ export interface AgentOptions {
    * session starts on T3's project defaults. 0 turns this off.
    */
   readonly ignoreReplayedChoicesMs?: number;
+  /** How long T3's titles are held back waiting for the echo of an editor rename. */
+  readonly titleSettleMs?: number;
 }
 
 const DEFAULT_IGNORE_REPLAYED_CHOICES_MS = 1_500;
+const DEFAULT_TITLE_SETTLE_MS = 5_000;
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
@@ -480,6 +512,7 @@ export class T3AcpAgent {
   private readonly sessions = new Map<string, SessionState>();
   private readonly reconnectGraceMs: number;
   private readonly ignoreReplayedChoicesMs: number;
+  private readonly titleSettleMs: number;
   private closed = false;
   /** Whether the editor shows ACP subagents; otherwise T3 subagents are plain tool cards. */
   private acceptsSubagents = false;
@@ -499,6 +532,7 @@ export class T3AcpAgent {
       );
     this.reconnectGraceMs = options.reconnectGraceMs ?? DEFAULT_RECONNECT_GRACE_MS;
     this.ignoreReplayedChoicesMs = options.ignoreReplayedChoicesMs ?? DEFAULT_IGNORE_REPLAYED_CHOICES_MS;
+    this.titleSettleMs = options.titleSettleMs ?? DEFAULT_TITLE_SETTLE_MS;
   }
 
   app(): acp.AgentApp {
@@ -510,6 +544,8 @@ export class T3AcpAgent {
     app.onRequest(acp.methods.agent.session.list, (context) => this.listSessions(context.params));
     app.onRequest(acp.methods.agent.session.close, (context) => this.closeSession(context.params));
     app.onRequest(acp.methods.agent.session.prompt, (context) => this.prompt(context.params));
+    // session/set_title is still unstable in ACP; Lathe sends it to agents that list the `title` capability.
+    app.onRequest(SET_TITLE_METHOD, { parse: parseSetTitle }, (context) => this.setTitle(context.params));
     app.onRequest(acp.methods.agent.session.setConfigOption, (context) => this.setConfigOption(context.params));
     app.onNotification(acp.methods.agent.session.cancel, (context) => this.cancel(context.params));
     return app;
@@ -523,7 +559,7 @@ export class T3AcpAgent {
       agentCapabilities: {
         loadSession: true,
         promptCapabilities: { image: true, audio: false, embeddedContext: true },
-        sessionCapabilities: { list: {}, resume: {}, close: {} },
+        sessionCapabilities: { list: {}, resume: {}, close: {}, title: {} } as acp.SessionCapabilities,
       },
       agentInfo: { name: "t3-acp-adapter", version: "0.1.0" },
     };
@@ -749,6 +785,116 @@ export class T3AcpAgent {
     }
   }
 
+  /**
+   * The editor renamed the session. T3 gets the same rename its own UI makes, so it keeps the name
+   * instead of generating one. Before the first prompt there is no thread yet; it is created with it.
+   */
+  private setTitle(params: acpUnstable.SetSessionTitleRequest): Promise<acpUnstable.SetSessionTitleResponse> {
+    const title = params.title.replace(/\s+/gu, " ").trim();
+    if (title === "") return Promise.reject(new acp.RequestError(-32602, "The title is empty."));
+    const session = this.sessions.get(params.sessionId);
+    if (session === undefined) return this.setListedThreadTitle(params.sessionId, title);
+    if (session.subagent !== undefined) {
+      return Promise.reject(new acp.RequestError(-32602, "A T3 subagent is named by its parent's card."));
+    }
+    // One rename at a time, so T3 ends on the last one the editor sent.
+    const result = session.titleQueue.then(() => this.applyTitle(session, title));
+    session.titleQueue = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
+  }
+
+  private async applyTitle(session: SessionState, title: string): Promise<acpUnstable.SetSessionTitleResponse> {
+    if (session.threadId === undefined && session.creatingThread !== undefined) {
+      // The thread is being created under the old name; rename it once it exists.
+      await session.creatingThread.catch(() => undefined);
+    }
+    if (session.closed) throw new acp.RequestError(-32002, `Unknown session ${session.sessionId}.`);
+    if (session.threadId === undefined) {
+      session.title = title;
+      session.titleRenamed = true;
+      return { title };
+    }
+    const previous = session.title;
+    // Set before T3 is asked: its echo can arrive before the command's reply.
+    session.title = title;
+    // T3 may not announce a rename to the title the thread already has, so none is awaited then.
+    const awaited = title !== previous;
+    const seenBefore = session.titleSeenWhileAwaiting;
+    if (awaited) {
+      session.awaitedTitles.push(title);
+      // Whatever T3 said before this rename is older than it.
+      session.titleSeenWhileAwaiting = undefined;
+      // The wait restarts once T3 has the rename, so an earlier one's timer can't cut it short.
+      if (session.titleSettle !== undefined) clearTimeout(session.titleSettle);
+      session.titleSettle = undefined;
+    }
+    try {
+      await this.client.setThreadTitle(session.threadId, title);
+    } catch (error) {
+      if (awaited) {
+        const index = session.awaitedTitles.lastIndexOf(title);
+        if (index >= 0) session.awaitedTitles.splice(index, 1);
+      }
+      if (session.title === title) session.title = previous;
+      if (session.awaitedTitles.length === 0) {
+        // Nothing left to wait for: what T3 said meanwhile is current again.
+        if (session.titleSettle !== undefined) clearTimeout(session.titleSettle);
+        session.titleSettle = undefined;
+        const latest = session.titleSeenWhileAwaiting;
+        session.titleSeenWhileAwaiting = undefined;
+        if (latest !== undefined && !session.closed) this.trackTitle(session, latest);
+      } else if (awaited && !session.closed) {
+        // Earlier renames still wait; what T3 said before this one is theirs again.
+        session.titleSeenWhileAwaiting ??= seenBefore;
+        this.armTitleSettle(session);
+      }
+      throw new acp.RequestError(-32603, `T3 didn't rename the thread: ${describeError(error)}`);
+    }
+    if (awaited && session.awaitedTitles.length > 0 && !session.closed) this.armTitleSettle(session);
+    return { title };
+  }
+
+  /**
+   * An echo that never matches (T3 stored the title differently, a reconnect skipped the event)
+   * must not hide T3's titles for good: after a while the wait ends and T3's latest title wins.
+   */
+  private armTitleSettle(session: SessionState): void {
+    if (session.titleSettle !== undefined) clearTimeout(session.titleSettle);
+    session.titleSettle = setTimeout(() => {
+      session.titleSettle = undefined;
+      if (session.closed) return;
+      session.awaitedTitles = [];
+      const latest = session.titleSeenWhileAwaiting;
+      session.titleSeenWhileAwaiting = undefined;
+      if (latest !== undefined) this.trackTitle(session, latest);
+    }, this.titleSettleMs);
+    session.titleSettle.unref?.();
+  }
+
+  /** A session the editor lists but hasn't opened: rename its T3 thread directly. */
+  private async setListedThreadTitle(sessionId: string, title: string): Promise<acpUnstable.SetSessionTitleResponse> {
+    const { projects, threads } = await this.client.shell();
+    const thread = threads.find((candidate) => candidate.id === sessionId);
+    const listed =
+      thread !== undefined &&
+      thread.deletedAt == null &&
+      thread.archivedAt == null &&
+      isListedThread(thread) &&
+      projects.some((project) => project.id === thread.projectId && project.deletedAt == null);
+    if (!listed) {
+      throw new acp.RequestError(-32002, `Unknown session ${sessionId}.`);
+    }
+    try {
+      await this.client.setThreadTitle(sessionId, title);
+    } catch (error) {
+      throw new acp.RequestError(-32603, `T3 didn't rename the thread: ${describeError(error)}`);
+    }
+    return { title };
+  }
+
   /** The editor no longer shows the session; a run it started keeps going in T3. */
   private closeSession(params: acp.CloseSessionRequest): acp.CloseSessionResponse {
     const session = this.sessions.get(params.sessionId);
@@ -761,6 +907,8 @@ export class T3AcpAgent {
     session.closed = true;
     session.closing.abort();
     if (session.commandsRetry !== undefined) clearTimeout(session.commandsRetry);
+    if (session.titleSettle !== undefined) clearTimeout(session.titleSettle);
+    session.titleSettle = undefined;
     session.commandsRetry = undefined;
     session.stream?.interrupt();
     session.stream = undefined;
@@ -977,11 +1125,31 @@ export class T3AcpAgent {
     this.syncThreadSettings(session, event.payload);
   }
 
-  /** T3 names threads after their first prompt; the editor's session list follows. */
-  private trackTitle(session: SessionState, thread: unknown): void {
+  /**
+   * T3 names threads after their first prompt; the editor's session list follows. With `announce`
+   * false (a loaded session's snapshot, whose history already carries its title) it is only noted.
+   */
+  private trackTitle(session: SessionState, thread: unknown, announce = true): void {
     if (!isObject(thread) || thread.id !== session.threadId) return;
-    if (typeof thread.title !== "string" || thread.title.trim() === "" || thread.title === session.title) return;
+    if (typeof thread.title !== "string" || thread.title.trim() === "") return;
+    if (session.awaitedTitles.length > 0) {
+      const echoed = session.awaitedTitles.indexOf(thread.title);
+      if (echoed >= 0) {
+        // An echo also settles the renames sent before it, and makes titles seen earlier stale.
+        session.awaitedTitles.splice(0, echoed + 1);
+        session.titleSeenWhileAwaiting = undefined;
+        if (session.awaitedTitles.length === 0 && session.titleSettle !== undefined) {
+          clearTimeout(session.titleSettle);
+          session.titleSettle = undefined;
+        }
+      } else {
+        session.titleSeenWhileAwaiting = thread;
+      }
+      return;
+    }
+    if (thread.title === session.title) return;
     session.title = thread.title;
+    if (!announce) return;
     this.notifyUpdate(session, {
       sessionUpdate: "session_info_update",
       title: thread.title,
@@ -1025,13 +1193,15 @@ export class T3AcpAgent {
       }
     }
     const created = { selection: session.selection, runtimeMode: session.runtimeMode };
-    // A placeholder until T3 names the thread after the first prompt; never sent to the editor.
-    const title = path.basename(session.cwd) || "ACP session";
+    // Without a name from the editor, a placeholder until T3 names the thread after the first prompt; never sent to the editor.
+    const renamed = session.titleRenamed && session.title !== undefined;
+    const title = renamed ? session.title! : path.basename(session.cwd) || "ACP session";
     session.title = title;
     const threadId = await this.client.createThread({
       threadId: session.sessionId,
       projectId: session.project.id,
       title,
+      ...(renamed ? { titleRenamed: true } : {}),
       modelSelection: created.selection,
       runtimeMode: created.runtimeMode,
       interactionMode: "default",
@@ -1323,8 +1493,7 @@ export class T3AcpAgent {
     // After a reconnect, changes made in T3 while cut off arrive only in the snapshot.
     this.syncThreadSettings(session, projection.thread);
     // A subagent's editor thread starts untitled, so its title goes out with its history too.
-    if (session.history === undefined || session.subagent !== undefined) this.trackTitle(session, projection.thread);
-    else if (isObject(projection.thread) && typeof projection.thread.title === "string") session.title = projection.thread.title;
+    this.trackTitle(session, projection.thread, session.history === undefined || session.subagent !== undefined);
     const runs = Array.isArray(projection.runs) ? projection.runs : [];
     session.runs.clear();
     for (const run of runs) {
