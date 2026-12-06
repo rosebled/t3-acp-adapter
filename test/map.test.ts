@@ -73,11 +73,11 @@ test("maps a file change with old and new text to an edit diff", () => {
   );
   assert.equal(tool?.kind, "edit");
   assert.equal(tool?.status, "completed");
-  assert.deepEqual(tool?.locations, [{ path: path.join(cwd, "src/main.ts") }]);
+  assert.deepEqual(tool?.locations, [{ path: path.resolve(cwd, "src/main.ts") }]);
   assert.deepEqual(tool?.content, [
     {
       type: "diff",
-      path: path.join(cwd, "src/main.ts"),
+      path: path.resolve(cwd, "src/main.ts"),
       oldText: "const a = 1;",
       newText: "const a = 2;",
     },
@@ -294,7 +294,7 @@ test("a diff over several files becomes diff cards for each file", () => {
   );
   assert.deepEqual(
     relativeTool?.content?.map((c) => (c.type === "diff" ? c.path : c.type)),
-    ["/proj/src/x.ts", "/proj/y.ts"],
+    [path.resolve("/proj/src/x.ts"), path.resolve("/proj/y.ts")],
   );
   // A part naming a file the item doesn't list shows the raw diff instead.
   const stray = describeToolItem(
@@ -315,8 +315,8 @@ test("diff parts find their files through git's prefixes and quoting", () => {
     "/proj",
   );
   assert.deepEqual(nestedTool?.content?.map((c) => (c.type === "diff" ? [c.path, c.newText] : c.type)), [
-    ["/proj/foo.ts", "new-root"],
-    ["/proj/b/foo.ts", "new-in-b"],
+    [path.resolve("/proj/foo.ts"), "new-root"],
+    [path.resolve("/proj/b/foo.ts"), "new-in-b"],
   ]);
   // Git writes non-ASCII bytes as octal escapes inside quotes.
   const quoted = [
@@ -330,7 +330,7 @@ test("diff parts find their files through git's prefixes and quoting", () => {
     { id: "r2", type: "file_change", changes: [{ path: 'café "x".txt' }, { path: "other.txt" }], status: "completed", diffStr: quoted },
     "/proj",
   );
-  assert.deepEqual(quotedTool?.content?.map((c) => (c.type === "diff" ? c.path : c.type)), ['/proj/café "x".txt', "/proj/other.txt"]);
+  assert.deepEqual(quotedTool?.content?.map((c) => (c.type === "diff" ? c.path : c.type)), [path.resolve('/proj/café "x".txt'), path.resolve("/proj/other.txt")]);
 });
 
 test("mentions become paths, and selections keep their text", () => {

@@ -37,8 +37,30 @@ export function resolveCliPath(explicit?: string): string {
   if (explicit !== undefined && explicit.length > 0) return explicit;
   const fromEnv = process.env.T3_ACP_ADAPTER_CLI;
   if (fromEnv !== undefined && fromEnv.length > 0) return fromEnv;
-  const home = path.join(os.homedir(), ".t3", "bin", "t3");
-  return existsSync(home) ? home : "t3";
+  const bin = path.join(os.homedir(), ".t3", "bin");
+  const names = process.platform === "win32" ? ["t3.exe", "t3.cmd", "t3.bat"] : ["t3"];
+  for (const name of names) {
+    const candidate = path.join(bin, name);
+    if (existsSync(candidate)) return candidate;
+  }
+  return "t3";
+}
+
+/**
+ * On Windows, Node can't run a `.cmd`/`.bat` file (or find one on PATH) without a shell, so the
+ * command line goes through cmd.exe with each part quoted. Elsewhere the CLI runs directly.
+ */
+export function cliInvocation(
+  cliPath: string,
+  args: ReadonlyArray<string>,
+  platform: NodeJS.Platform = process.platform,
+): { file: string; args: string[]; shell: boolean } {
+  if (platform !== "win32" || /\.exe$/i.test(cliPath)) return { file: cliPath, args: [...args], shell: false };
+  const quote = (part: string): string => {
+    if (/["%^&|<>!\r\n]/.test(part)) throw new AuthError(`Can't pass ${JSON.stringify(part)} to cmd.exe safely.`);
+    return /[\s]/.test(part) || part.length === 0 ? `"${part}"` : part;
+  };
+  return { file: quote(cliPath), args: args.map(quote), shell: true };
 }
 
 export function resolveCredentialsPath(): string {
@@ -226,7 +248,8 @@ export class ServerAuth {
     ];
     let stdout: string;
     try {
-      const result = await execFileAsync(this.cliPath, args, { maxBuffer: 1024 * 1024, timeout: 30_000 });
+      const run = cliInvocation(this.cliPath, args);
+      const result = await execFileAsync(run.file, run.args, { maxBuffer: 1024 * 1024, timeout: 30_000, shell: run.shell });
       stdout = result.stdout;
     } catch (error) {
       const stderr = typeof error === "object" && error !== null && "stderr" in error ? String(error.stderr) : "";
