@@ -55,35 +55,58 @@ function occurrences(text: string, needle: string, wholeLines: boolean): number[
   return found;
 }
 
-/** The text with one edit taken back, or Skip when that can't be done safely. */
-function undoOne(text: string | null, edit: FileEdit): string | null {
+/** Where taking back one edit changes `text`: replace `start`..`end` with `replacement`. */
+export interface UndoSpot {
+  readonly start: number;
+  readonly end: number;
+  readonly replacement: string;
+}
+
+/**
+ * Where the agent's change sits in a file's `text`, and what puts back the text it replaced; or why
+ * that can't be told safely. Not for edits that created a file (`oldText` null).
+ */
+export function locateUndo(text: string, edit: FileEdit & { readonly oldText: string }): UndoSpot | { readonly skip: string } {
   // Diffs drop carriage returns; match a Windows file's line endings.
-  const crlf = text !== null && text.includes("\r\n");
+  const crlf = text.includes("\r\n");
   const lines = (value: string) => (crlf && !value.includes("\r") ? value.replace(/\n/g, "\r\n") : value);
   const newText = lines(edit.newText);
-  if (edit.oldText === null) {
-    // A file the agent created: delete it, unless someone changed it since.
-    if (text === null) return null;
-    if (text === newText || text === edit.newText) return null;
-    throw new Skip("the file the agent created was changed since");
-  }
   const oldText = lines(edit.oldText);
-  if (text === null) throw new Skip("the file no longer exists");
-  if (newText === oldText) return text;
-  if (newText === "") throw new Skip("the agent only removed text there, and where it was can't be told");
+  if (newText === oldText) return { start: 0, end: 0, replacement: "" };
+  if (newText === "") return { skip: "the agent only removed text there, and where it was can't be told" };
   const found = occurrences(text, newText, edit.wholeLines);
-  if (found.length === 0) throw new Skip("the agent's change was edited since");
-  if (found.length > 1) throw new Skip("the agent's change appears more than once, so which to undo can't be told");
+  if (found.length === 0) return { skip: "the agent's change was edited since" };
+  if (found.length > 1) return { skip: "the agent's change appears more than once, so which to undo can't be told" };
   const at = found[0]!;
-  let end = at + newText.length;
   let start = at;
+  let end = at + newText.length;
   if (edit.wholeLines && oldText === "") {
     // Lines the agent only added: take their line ending with them, or the one before at the end of the file.
     const ending = /^\r?\n/.exec(text.slice(end));
     if (ending !== null) end += ending[0].length;
     else if (at > 0) start -= text.slice(0, at).endsWith("\r\n") ? 2 : 1;
   }
-  return text.slice(0, start) + oldText + text.slice(end);
+  return { start, end, replacement: oldText };
+}
+
+/** Whether a file the agent created still holds just what it wrote, so deleting it loses nothing else. */
+export function createdUnchanged(text: string, edit: FileEdit): boolean {
+  const crlf = text.includes("\r\n");
+  return text === edit.newText || (crlf && !edit.newText.includes("\r") && text === edit.newText.replace(/\n/g, "\r\n"));
+}
+
+/** The text with one edit taken back, or Skip when that can't be done safely. */
+function undoOne(text: string | null, edit: FileEdit): string | null {
+  if (edit.oldText === null) {
+    // A file the agent created: delete it, unless someone changed it since.
+    if (text === null) return null;
+    if (createdUnchanged(text, edit)) return null;
+    throw new Skip("the file the agent created was changed since");
+  }
+  if (text === null) throw new Skip("the file no longer exists");
+  const spot = locateUndo(text, { ...edit, oldText: edit.oldText });
+  if ("skip" in spot) throw new Skip(spot.skip);
+  return text.slice(0, spot.start) + spot.replacement + text.slice(spot.end);
 }
 
 /**

@@ -53,6 +53,7 @@ import {
 } from "./t3/models.js";
 import type { RpcStream } from "./t3/socket.js";
 import { filesChangedAfter, restoreOverlap, revertSteps, type RevertFile, type RevertStep } from "./t3/revert.js";
+import { offerEdits, withdrawEdits } from "./t3/review.js";
 import { undoEdits, type UndoOutcome } from "./t3/undo.js";
 
 type RunOutcome = "completed" | "failed" | "cancelled";
@@ -229,6 +230,25 @@ function shortened(text: string, limit: number): string {
   const cut = text.slice(0, limit);
   const space = cut.lastIndexOf(" ");
   return `${(space > limit / 2 ? cut.slice(0, space) : cut).trimEnd()}\u2026`;
+}
+
+/** The edit items in `runIds`. */
+function fileItemIds(projection: unknown, runIds: ReadonlySet<string>): string[] {
+  const items = isObject(projection) && Array.isArray(projection.turnItems) ? (projection.turnItems as T3TurnItem[]) : [];
+  return items
+    .filter((item) => item.type === "file_change" && typeof item.runId === "string" && runIds.has(item.runId) && typeof item.id === "string")
+    .map((item) => item.id!);
+}
+
+/** Edit items every one of whose files was put back. */
+function fullyUndone(keys: ReadonlyArray<{ key: string; path: string }>, outcomes: ReadonlyArray<UndoOutcome>): string[] {
+  const succeeded = new Set(outcomes.filter((outcome) => outcome.status === "success").map((outcome) => outcome.path));
+  const byItem = new Map<string, boolean>();
+  for (const { key, path: filePath } of keys) {
+    const itemId = key.slice(0, key.lastIndexOf("\n"));
+    byItem.set(itemId, (byItem.get(itemId) ?? true) && succeeded.has(filePath));
+  }
+  return [...byItem].filter(([, done]) => done).map(([itemId]) => itemId);
 }
 
 /** One file's part of one T3 edit item, as `/undo-edits` records what it undid. */
@@ -449,6 +469,10 @@ interface SessionState {
   readonly undoneRuns: Set<string>;
   /** While history is replayed, when T3 made the item being shown; Devin shows it as the entry's time. */
   replayTime: string | undefined;
+  /** Set while history is replayed or absorbed: those edits are old and aren't offered for review. */
+  replaying: boolean;
+  /** Edit items already offered to the review extension, so a repeated update doesn't bring back a kept one. */
+  readonly offeredEdits: Set<string>;
 }
 
 /** The folder a new thread for `cwd` runs in: the project's root when `cwd` is that root, else `cwd` itself. */
@@ -530,6 +554,8 @@ function createSessionState(
     undoneEdits: new Set(),
     undoneRuns: new Set(),
     replayTime: undefined,
+    replaying: false,
+    offeredEdits: new Set(),
   };
 }
 
@@ -1630,6 +1656,7 @@ export class T3AcpAgent {
       const found = await this.agentEditsOf(session, new Set([run.id as string]), session.undoneEdits);
       this.ensureOpen(session);
       const outcomes = await undoEdits(found.edits);
+      this.withdrawFromReview(session, fullyUndone(found.keys, outcomes));
       session.undoneRuns.add(run.id as string);
       // Only edits actually taken back count as undone: a later revert still reports, and stops at, the rest.
       const undone = new Set(outcomes.filter((outcome) => outcome.status === "success").map((outcome) => outcome.path));
@@ -1837,6 +1864,7 @@ export class T3AcpAgent {
             .map((item) => item as T3TurnItem);
     const views = new Map<string, TurnView>();
     session.muted = history === "absorb";
+    session.replaying = true;
     try {
       for (const item of items) {
         const runId = typeof item.runId === "string" ? item.runId : undefined;
@@ -1853,6 +1881,7 @@ export class T3AcpAgent {
       }
     } finally {
       session.muted = false;
+      session.replaying = false;
       session.replayTime = undefined;
     }
     for (const [key, view] of views) {
@@ -2146,6 +2175,9 @@ export class T3AcpAgent {
       (item.type === "file_change" && item.oldStr === undefined) ||
       ((item.type === "command_execution" || item.type === "dynamic_tool") &&
         (item as { outputOmitted?: unknown }).outputOmitted === true);
+    // Live edits, not history being replayed, go to the edit review extension.
+    const live = !session.replaying && !session.muted;
+    if (live && !wanted && item.type === "file_change" && item.status === "completed") this.offerForReview(session, item);
     if (!wanted || typeof item.id !== "string" || session.muted || session.closed) return;
     if (item.status !== "completed" && item.status !== "failed") return;
     const key = `${item.id}:${item.status}`;
@@ -2157,7 +2189,9 @@ export class T3AcpAgent {
     const fetch: Promise<void> = this.limitFetch(() => (session.closed ? Promise.resolve(undefined) : this.client.turnItem(threadId, itemId)))
       .then((full) => {
         if (session.closed) return;
-        if (isObject(full) && full.id === itemId) this.sendTool(session, view, full as T3TurnItem);
+        if (!isObject(full) || full.id !== itemId) return;
+        this.sendTool(session, view, full as T3TurnItem);
+        if (live && full.type === "file_change" && full.status === "completed") this.offerForReview(session, full as T3TurnItem);
       })
       .catch((error: unknown) => {
         debug(`could not fetch turn item ${itemId}: ${describeError(error)}`);
@@ -2166,6 +2200,25 @@ export class T3AcpAgent {
         view.fetches.delete(fetch);
       });
     view.fetches.add(fetch);
+  }
+
+  /** Offers a finished edit to the T3 Code Edit Review extension in Devin, when it is installed. */
+  private offerForReview(session: SessionState, item: T3TurnItem): void {
+    if (!this.devinClient || typeof item.id !== "string" || session.offeredEdits.has(item.id)) return;
+    const edits = fileEdits(item, session.folder);
+    if (edits === undefined || edits.length === 0) return;
+    session.offeredEdits.add(item.id);
+    const ordinal = (item as { ordinal?: unknown }).ordinal;
+    offerEdits(threadOf(session), item.id, edits, {
+      ...(itemTime(item as Record<string, unknown>) === undefined ? {} : { at: itemTime(item as Record<string, unknown>)! }),
+      ...(typeof ordinal === "number" ? { ordinal } : {}),
+    }).catch((error: unknown) => debug(`could not offer edit ${item.id} for review: ${describeError(error)}`));
+  }
+
+  /** Takes back review entries for edits undone another way, so the extension doesn't show them. */
+  private withdrawFromReview(session: SessionState, itemIds: Iterable<string>): void {
+    if (!this.devinClient) return;
+    withdrawEdits(threadOf(session), itemIds).catch((error: unknown) => debug(`could not withdraw edits from review: ${describeError(error)}`));
   }
 
   /** A thread's history can hold hundreds of edits; fetch their full items a few at a time. */
@@ -3030,12 +3083,16 @@ export class T3AcpAgent {
         }
       }
       await this.waitForRollback(session, threadId, step.runId, commandId);
+      // Edits put back are withdrawn from the review extension; ones left in place stay reviewable.
+      const undone = fallback === undefined ? [] : await undoEdits(fallback.edits);
+      if (restoreFiles) this.withdrawFromReview(session, fileItemIds(projection, runIds));
+      else if (fallback !== undefined) this.withdrawFromReview(session, fullyUndone(fallback.keys, undone));
       const outcomes: Array<Record<string, unknown>> = restoreFiles
         ? filesChangedAfter(projection, step.turnCount).files.map((file) => ({ path: file.path, status: "success" }))
         : fallback === undefined
           ? []
           : [
-              ...(await undoEdits(fallback.edits)).map((outcome) => devinOutcome({ ...outcome, path: this.shownPath(session, outcome.path) })),
+              ...undone.map((outcome) => devinOutcome({ ...outcome, path: this.shownPath(session, outcome.path) })),
               ...fallback.unknown.map((filePath) => ({ path: this.shownPath(session, filePath), status: "skipped", reason: "T3 didn't keep the text of an edit to it" })),
             ];
       // A step listing started before the rewind must not bring the removed messages back.

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -9,6 +9,7 @@ import * as acp from "@agentclientprotocol/sdk";
 import { T3AcpAgent, type T3Api } from "../src/agent.js";
 import type { T3ProviderCatalog } from "../src/t3/commands.js";
 import type { ImageUpload } from "../src/t3/map.js";
+import { offerEdits, reviewFolder } from "../src/t3/review.js";
 import type { RpcStream } from "../src/t3/socket.js";
 
 const THREAD = "thread-1";
@@ -3696,6 +3697,37 @@ test("a file a T3 edit names but kept no text for is left whole on Devin's rever
     },
     { devin: true },
   );
+});
+
+test("/undo-edits withdraws from Devin's edit review only the edits it put back", async () => {
+  const fake = new FakeT3();
+  revertableThread(fake);
+  fake.projection.thread = { id: "t-rev", worktreePath: null };
+  const { notes, edited } = agentEdits(fake);
+  const previous = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME = mkdtempSync(path.join(os.tmpdir(), "review-config-"));
+  try {
+    const folder = reviewFolder();
+    mkdirSync(folder, { recursive: true });
+    await offerEdits("t-rev", "e2", [{ path: notes, oldText: "alpha\nbeta", newText: "alpha\nbeta\ngamma", wholeLines: true }]);
+    await offerEdits("t-rev", "e3", [{ path: edited, oldText: "x = 1", newText: "x = 2", wholeLines: false }]);
+    await withAgent(
+      fake,
+      async (context) => {
+        await loadDevinThread(context, fake);
+        await prompt(context, "t-rev", "/undo-edits");
+        await prompt(context, "t-rev", "/undo-edits");
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        // notes.txt was undone; edited.txt was changed since, so its edit stays up for review.
+        const left = readdirSync(folder).map((name) => JSON.parse(readFileSync(path.join(folder, name), "utf8")).itemId);
+        assert.deepEqual(left, ["e3"]);
+      },
+      { devin: true },
+    );
+  } finally {
+    if (previous === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = previous;
+  }
 });
 
 test("/undo-edits waits for T3 to finish its run", async () => {

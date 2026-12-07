@@ -90,6 +90,17 @@ In Devin, a message's toolbar also has **Revert** and **Fork**:
 
 Reopened threads show each message's original time.
 
+### Keep / Reject on T3's edits in Devin
+
+Devin's own edit review only covers its built-in agent. For T3's edits, install the companion extension in [`extension/`](extension/):
+
+```sh
+cd extension && npm install && npm run build && npm run package
+/Applications/Devin.app/Contents/Resources/app/bin/devin-desktop --install-extension t3-edit-review.vsix
+```
+
+Then run **Developer: Reload Window**. From then on, each edit T3 finishes in a Devin session shows in the file with its changed lines highlighted and **Keep** / **Reject** above it (**Delete** for a file T3 created). The Explorer's **T3 Changes** list has every pending edit, with Keep All / Reject All, and the status bar counts them. Reject puts back only the lines T3 changed and saves the file; if you've changed those lines since, it leaves them and says why. Like `/undo-edits`, Keep and Reject don't tell T3, so mention a rejected change if you keep working in that thread. Edits taken back with Revert or `/undo-edits` drop out of the list.
+
 ## Options
 
 Add these to `args` after the path to `main.js`:

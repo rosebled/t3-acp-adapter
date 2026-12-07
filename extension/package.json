@@ -1,0 +1,150 @@
+{
+  "name": "t3-edit-review",
+  "displayName": "T3 Code Edit Review",
+  "description": "Keep or reject the file edits T3 Code makes through t3-acp-adapter",
+  "version": "0.1.0",
+  "publisher": "rosebled",
+  "author": "rosebled",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/rosebled/t3-acp-adapter"
+  },
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "main": "./dist/extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "scripts": {
+    "build": "esbuild src/extension.ts --bundle --outfile=dist/extension.js --format=cjs --platform=node --target=node20 --external:vscode",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "package": "npx -y @vscode/vsce@3.6.0 package --no-dependencies -o t3-edit-review.vsix"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.11",
+    "@types/vscode": "~1.90.0",
+    "esbuild": "0.25.12",
+    "typescript": "7.0.2"
+  },
+  "contributes": {
+    "views": {
+      "explorer": [
+        {
+          "id": "t3EditReview.changes",
+          "name": "T3 Changes",
+          "when": "t3EditReview.hasChanges"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "t3EditReview.keep",
+        "title": "Keep",
+        "category": "T3 Edit Review",
+        "icon": "$(check)"
+      },
+      {
+        "command": "t3EditReview.reject",
+        "title": "Reject",
+        "category": "T3 Edit Review",
+        "icon": "$(discard)"
+      },
+      {
+        "command": "t3EditReview.dismiss",
+        "title": "Dismiss",
+        "category": "T3 Edit Review",
+        "icon": "$(close)"
+      },
+      {
+        "command": "t3EditReview.keepAll",
+        "title": "Keep All",
+        "category": "T3 Edit Review",
+        "icon": "$(check-all)"
+      },
+      {
+        "command": "t3EditReview.rejectAll",
+        "title": "Reject All",
+        "category": "T3 Edit Review",
+        "icon": "$(discard)"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "t3EditReview.keepAll",
+          "when": "view == t3EditReview.changes",
+          "group": "navigation@1"
+        },
+        {
+          "command": "t3EditReview.rejectAll",
+          "when": "view == t3EditReview.changes",
+          "group": "navigation@2"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "t3EditReview.keep",
+          "when": "view == t3EditReview.changes && viewItem == t3Pending",
+          "group": "inline@1"
+        },
+        {
+          "command": "t3EditReview.reject",
+          "when": "view == t3EditReview.changes && viewItem == t3Pending",
+          "group": "inline@2"
+        },
+        {
+          "command": "t3EditReview.keep",
+          "when": "view == t3EditReview.changes && viewItem == t3Created",
+          "group": "inline@1"
+        },
+        {
+          "command": "t3EditReview.reject",
+          "when": "view == t3EditReview.changes && viewItem == t3Created",
+          "group": "inline@2"
+        },
+        {
+          "command": "t3EditReview.dismiss",
+          "when": "view == t3EditReview.changes && viewItem == t3Stale",
+          "group": "inline@1"
+        },
+        {
+          "command": "t3EditReview.keepAll",
+          "when": "view == t3EditReview.changes && viewItem == t3File",
+          "group": "inline@1"
+        },
+        {
+          "command": "t3EditReview.rejectAll",
+          "when": "view == t3EditReview.changes && viewItem == t3File",
+          "group": "inline@2"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "t3EditReview.keep",
+          "when": "false"
+        },
+        {
+          "command": "t3EditReview.reject",
+          "when": "false"
+        },
+        {
+          "command": "t3EditReview.dismiss",
+          "when": "false"
+        },
+        {
+          "command": "t3EditReview.keepAll",
+          "when": "t3EditReview.hasChanges"
+        },
+        {
+          "command": "t3EditReview.rejectAll",
+          "when": "t3EditReview.hasChanges"
+        }
+      ]
+    }
+  }
+}
