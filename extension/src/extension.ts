@@ -9,7 +9,7 @@ import * as path from "node:path";
 import * as vscode from "vscode";
 
 import { recordRejected } from "../../src/t3/rejected.js";
-import { reviewFolder, type ReviewEntry } from "../../src/t3/review.js";
+import { reviewFolder, type ReviewEntry } from "../../src/devin/review.js";
 import { NOTICE_FORMAT, noticesFolder, type NoticeAction } from "../../src/notices.js";
 import {
   changedLines,

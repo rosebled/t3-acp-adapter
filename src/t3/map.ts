@@ -1008,3 +1008,9 @@ export function imagesFromBlocks(blocks: ReadonlyArray<acp.ContentBlock>): Image
 function megabytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
+
+/** When T3 made an item: its start, else its last change. */
+export function itemTime(item: Record<string, unknown>): string | undefined {
+  const time = typeof item.startedAt === "string" ? item.startedAt : item.updatedAt;
+  return typeof time === "string" && !Number.isNaN(Date.parse(time)) ? time : undefined;
+}

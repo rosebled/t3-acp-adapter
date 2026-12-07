@@ -11,7 +11,7 @@ import type { GitRunner, UpdateCheckOptions } from "../src/update.js";
 import type { T3ProviderCatalog } from "../src/t3/commands.js";
 import type { ImageUpload } from "../src/t3/map.js";
 import { claimRejected, recordRejected } from "../src/t3/rejected.js";
-import { offerEdits, reviewFolder } from "../src/t3/review.js";
+import { offerEdits, reviewFolder } from "../src/devin/review.js";
 import type { RpcStream } from "../src/t3/socket.js";
 
 const THREAD = "thread-1";
@@ -3766,7 +3766,7 @@ test("Devin's revert names steps by node id per action, survives a dropped check
 });
 
 test("a message whose continuation still runs isn't offered for revert", async () => {
-  const { revertSteps } = await import("../src/t3/revert.js");
+  const { revertSteps } = await import("../src/devin/steps.js");
   const checkpoints = [
     { id: "cp-0", scopeId: "root", runId: null, appRunOrdinal: null, ordinalWithinScope: 0, status: "ready", files: [] },
     { id: "cp-1", scopeId: "root", runId: "run-1", appRunOrdinal: 1, ordinalWithinScope: 1, status: "ready", files: [] },

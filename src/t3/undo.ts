@@ -152,3 +152,24 @@ export async function undoEdits(edits: ReadonlyArray<FileEdit>, options: { dryRu
   }
   return outcomes;
 }
+
+/** One file's part of one T3 edit item, as `/undo-edits` records what it undid. */
+export function undoKey(itemId: string, filePath: string): string {
+  return `${itemId}\n${filePath}`;
+}
+
+/** Edit items every one of whose files was put back. */
+export function fullyUndone(keys: ReadonlyArray<{ key: string; path: string }>, outcomes: ReadonlyArray<UndoOutcome>): string[] {
+  const succeeded = new Set(outcomes.filter((outcome) => outcome.status === "success").map((outcome) => outcome.path));
+  const byItem = new Map<string, boolean>();
+  for (const { key, path: filePath } of keys) {
+    const itemId = key.slice(0, key.lastIndexOf("\n"));
+    byItem.set(itemId, (byItem.get(itemId) ?? true) && succeeded.has(filePath));
+  }
+  return [...byItem].filter(([, done]) => done).map(([itemId]) => itemId);
+}
+
+/** Why an undo left a file alone, or failed on it. */
+export function outcomeReason(outcome: UndoOutcome): string {
+  return outcome.status === "skipped" ? outcome.reason : outcome.status === "failed" ? outcome.error : "";
+}

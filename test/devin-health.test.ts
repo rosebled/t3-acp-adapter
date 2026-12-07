@@ -7,12 +7,12 @@ import { test } from "node:test";
 
 import {
   BUNDLE_NAMES,
-  DEVIN_REVERT_FLAG,
   DEVIN_VERIFIED_VERSION,
   DevinHealth,
   EXPECTED_CLIENT_FLAGS,
   inspectDevinBundle,
-} from "../src/devin-health.js";
+} from "../src/devin/health.js";
+import { DEVIN_REVERT_FLAG } from "../src/devin/flags.js";
 import { NOTICE_FORMAT } from "../src/notices.js";
 
 function tempDir(prefix: string): string {

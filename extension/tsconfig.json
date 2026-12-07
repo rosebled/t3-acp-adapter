@@ -12,5 +12,5 @@
     "noEmit": true,
     "types": ["node", "vscode"]
   },
-  "include": ["src/**/*.ts", "../src/t3/review.ts", "../src/t3/undo.ts", "../src/t3/map.ts", "../src/notices.ts"]
+  "include": ["src/**/*.ts", "../src/devin/review.ts", "../src/config.ts", "../src/t3/undo.ts", "../src/t3/map.ts", "../src/notices.ts"]
 }

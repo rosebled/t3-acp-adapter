@@ -6,7 +6,7 @@
 
 import path from "node:path";
 
-import type { T3Shell, T3ThreadShell } from "./client.js";
+import type { T3Shell, T3ThreadShell } from "../t3/client.js";
 
 export interface RevertFile {
   readonly path: string;

@@ -15,7 +15,7 @@ import path from "node:path";
 
 import { debug } from "./log.js";
 import type { NoticeBoard } from "./notices.js";
-import { configFolder } from "./t3/review.js";
+import { configFolder } from "./config.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const FAILURE_RETRY_MS = 60 * 60 * 1000;

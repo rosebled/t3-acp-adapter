@@ -8,10 +8,10 @@
 
 import { createHash, randomBytes } from "node:crypto";
 import { promises as fs } from "node:fs";
-import os from "node:os";
 import path from "node:path";
 
-import type { FileEdit } from "./map.js";
+import { configFolder } from "../config.js";
+import type { FileEdit } from "../t3/map.js";
 
 /** Bumped when an entry's shape changes in a way older extensions can't read. */
 export const REVIEW_FORMAT = 1;
@@ -33,12 +33,6 @@ export interface ReviewEntry {
   readonly at: string;
   /** T3's order of the item within its thread; orders a thread's edits more surely than `at`. */
   readonly ordinal?: number;
-}
-
-/** The adapter's config folder: `$XDG_CONFIG_HOME/t3-acp-adapter` or `~/.config/t3-acp-adapter`. */
-export function configFolder(base?: string): string {
-  const configHome = base ?? (process.env.XDG_CONFIG_HOME !== undefined && process.env.XDG_CONFIG_HOME.length > 0 ? process.env.XDG_CONFIG_HOME : path.join(os.homedir(), ".config"));
-  return path.join(configHome, "t3-acp-adapter");
 }
 
 export function reviewFolder(): string {

@@ -13,7 +13,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 
 import { debug, info, warn } from "./log.js";
-import { configFolder } from "./t3/review.js";
+import { configFolder } from "./config.js";
 
 /** Bumped when a notice's shape changes in a way older extensions can't read. */
 export const NOTICE_FORMAT = 1;

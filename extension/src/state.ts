@@ -5,7 +5,7 @@
 
 import path from "node:path";
 
-import { REVIEW_FORMAT, type ReviewEntry } from "../../src/t3/review.js";
+import { REVIEW_FORMAT, type ReviewEntry } from "../../src/devin/review.js";
 import { createdUnchanged, locateUndo } from "../../src/t3/undo.js";
 
 /** One entry file: where it is on disk (its id), and what it says. */

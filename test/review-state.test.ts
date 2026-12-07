@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { changedLines, entryState, isExpired, parseEntry, pendingLines, replacedText, sortNewestFirst, type ReviewItem } from "../extension/src/state.js";
-import type { ReviewEntry } from "../src/t3/review.js";
+import type { ReviewEntry } from "../src/devin/review.js";
 
 function entry(overrides: Partial<ReviewEntry> = {}): ReviewEntry {
   return {

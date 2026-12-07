@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 
-import { offerEdits, withdrawEdits } from "../src/t3/review.js";
+import { offerEdits, withdrawEdits } from "../src/devin/review.js";
 
 const edit = { path: "/ws/a.txt", oldText: "one", newText: "ONE", wholeLines: true };
 
