@@ -48,7 +48,16 @@ At launch the adapter also checks GitHub for a newer commit on `main` and tells 
 
 ### Devin Desktop
 
-Devin Desktop reads custom ACP agents from a local registry file, `~/.windsurf/acp/registry.json` (the command palette's **Devin: Open Local ACP Agent Registry** opens it). Add an entry for the adapter:
+If Devin Desktop is installed, `npm run build` sets the adapter up in it for you: it adds T3 Code to Devin's agent registry (`~/.windsurf/acp/registry.json`), turns it on in Devin's settings (`"devin.acp.enabledAgents": { "t3-code": true }`), and builds and installs the [T3 Code for Devin extension](#the-t3-code-for-devin-extension-keep--reject-on-t3s-edits). The adapter checks again each time it starts, in any editor, so installing Devin later is picked up the next time you use T3 Code in Zed or Lathe, or when you run `npm run devin-setup`. It also fixes the registry entry if Node or the checkout moves.
+
+Each piece is added once per Devin install: if you remove one yourself while Devin is still installed, it stays removed. Once Devin is uninstalled, the adapter takes all of it back out (the registry entry, the settings and the extension). Devin's own updates swap the app out for a moment, so removal waits until Devin has been missing for two checks at least ten minutes apart; `npm run devin-setup` removes it at once. This works on macOS. On Windows it sets up when Devin is in its usual folder or on `PATH`, but never removes anything, since Windows has no reliable way to tell that Devin is gone; run `npm run devin-setup -- --remove` there after uninstalling (it removes only when it can't find Devin). On Linux, or to turn it off, set `T3_ACP_ADAPTER_NO_DEVIN_SETUP=1` (or pass `--no-devin-setup`) and set it up by hand as below.
+
+Then run **Devin: Reload ACP Connections** from the command palette, open the agent panel, and pick **T3 Code** in the agent chip under the prompt box. Run **Devin: Reload ACP Connections** again after each `npm run build`.
+
+<details>
+<summary>Setting it up by hand</summary>
+
+Add an entry for the adapter to `~/.windsurf/acp/registry.json` (the command palette's **Devin: Open Local ACP Agent Registry** opens it):
 
 ```json
 {
@@ -73,15 +82,9 @@ Devin Desktop reads custom ACP agents from a local registry file, `~/.windsurf/a
 }
 ```
 
-With `"archive": ""`, Devin runs `cmd` as given. The key is your platform: `darwin`, `linux` or `windows`, followed by `-aarch64` or `-x86_64`. Use absolute paths, as above.
+With `"archive": ""`, Devin runs `cmd` as given. The key is your platform: `darwin`, `linux` or `windows`, followed by `-aarch64` or `-x86_64`. Use absolute paths, as above. Then add `"devin.acp.enabledAgents": { "t3-code": true }` to Devin's user settings (on macOS, `~/Library/Application Support/Devin/User/settings.json`).
 
-Devin only starts registered agents that are enabled. Add this to its user settings (on macOS, `~/Library/Application Support/Devin/User/settings.json`):
-
-```json
-"devin.acp.enabledAgents": { "t3-code": true }
-```
-
-Then run **Devin: Reload ACP Connections** from the command palette, open the agent panel, and pick **T3 Code** in the agent chip under the prompt box. Run **Devin: Reload ACP Connections** again after each `npm run build`.
+</details>
 
 T3 subagents and delegated tasks show as Devin's own subagent blocks in the chat: the subagent's messages, tool cards and approvals stream inside the block, and its **Stop** button stops the T3 task. Renaming a session from Devin's session list renames its T3 thread.
 
@@ -96,7 +99,7 @@ These Devin features rely on private, undocumented parts of Devin's own files. I
 
 ### The T3 Code for Devin extension: Keep / Reject on T3's edits
 
-Devin's own edit review only covers its built-in agent. For T3's edits, install the T3 Code for Devin extension in [`extension/`](extension/) (it also shows the adapter's warnings above as pop-ups):
+Devin's own edit review only covers its built-in agent. For T3's edits, the T3 Code for Devin extension in [`extension/`](extension/) adds a review (it also shows the adapter's warnings above as pop-ups). The Devin setup above installs it; to install it by hand:
 
 ```sh
 cd extension && npm install && npm run build && npm run package
@@ -116,6 +119,7 @@ Add these to `args` after the path to `main.js`:
 | `--cli <path>` | `T3_ACP_ADAPTER_CLI` | Path to the `t3` CLI |
 | `--keep-editor-choices` | | Apply the menu choices the editor remembers (see below) |
 | `--no-update-check` | `T3_ACP_ADAPTER_NO_UPDATE_CHECK=1` | Don't check GitHub at launch for a newer adapter |
+| `--no-devin-setup` | `T3_ACP_ADAPTER_NO_DEVIN_SETUP=1` | Don't set the adapter up in Devin Desktop, or remove that setup (the variable also skips it in `npm run build`) |
 | | `T3_ACP_ADAPTER_DEBUG=1` | Verbose logs on stderr |
 
 Put environment variables in the agent's `"env"` object in the editor settings.
@@ -143,7 +147,7 @@ npm test        # builds, then runs the unit tests against a fake T3 server
 npm run smoke   # end-to-end check against your real local T3 server; archives the thread it creates
 ```
 
-Everything specific to Devin Desktop lives in [`src/devin/`](src/devin/) (its private `cognition.ai/*` extensions, the health check, and the edit hand-off to the extension) and [`extension/`](extension/). The rest of the adapter reaches it only through `DevinSupport`, which does nothing for other editors, so keep new Devin-only features inside that folder.
+Everything specific to Devin Desktop lives in [`src/devin/`](src/devin/) (its private `cognition.ai/*` extensions, the health check, the edit hand-off to the extension, and the automatic setup run by `scripts/devin-setup.ts`) and [`extension/`](extension/). The rest of the adapter reaches it only through `DevinSupport`, which does nothing for other editors, so keep new Devin-only features inside that folder.
 
 ## Not done yet
 

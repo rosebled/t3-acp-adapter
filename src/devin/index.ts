@@ -5,8 +5,9 @@
  * and the health check that notices when a Devin update breaks any of these.
  *
  * The agent talks to Devin only through `DevinSupport`; for other editors every method does nothing.
- * Dropping Devin support means deleting this folder, `extension/`, the Devin tests, and the calls
- * the agent makes into `DevinSupport` (each marked "Devin").
+ * Dropping Devin support means deleting this folder, `extension/`, the Devin tests,
+ * `scripts/devin-setup.ts` with its package.json scripts, and the calls the agent makes into
+ * `DevinSupport` and `DevinSetup` (each marked "Devin").
  */
 
 import { randomUUID } from "node:crypto";

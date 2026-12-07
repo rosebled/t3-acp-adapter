@@ -7,6 +7,7 @@ import type * as acpUnstable from "@agentclientprotocol/sdk/unstable";
 
 import { debug, describeError, info, warn } from "./log.js";
 import { DevinSupport, type DevinHost } from "./devin/index.js";
+import { DevinSetup, setupNotice, type DevinSetupOptions } from "./devin/setup.js";
 import { NoticeBoard } from "./notices.js";
 import { UpdateChecker, type UpdateCheckOptions } from "./update.js";
 import { ServerAuth } from "./t3/auth.js";
@@ -463,6 +464,8 @@ export interface AgentOptions {
   readonly devinHealth?: { readonly configDir?: string; readonly appDir?: string | null };
   /** Overrides for the launch update check; tests point it at temp folders and fake network and git. */
   readonly updateCheck?: UpdateCheckOptions;
+  /** Devin: set the adapter up in Devin Desktop when it's installed, and remove that once it's gone. Off unless given. */
+  readonly devinSetup?: DevinSetupOptions;
 }
 
 const DEFAULT_IGNORE_REPLAYED_CHOICES_MS = 1_500;
@@ -614,6 +617,7 @@ export class T3AcpAgent {
   /** The launch update check for the adapter's own checkout. */
   private readonly updateCheck: UpdateChecker;
   private updateCheckDone: Promise<void> = Promise.resolve();
+  private readonly devinSetup: DevinSetup | undefined;
 
   constructor(private readonly options: AgentOptions = {}, client?: T3Api) {
     this.client =
@@ -632,6 +636,7 @@ export class T3AcpAgent {
       board: this.notices,
     });
     this.updateCheck = new UpdateChecker({ ...options.updateCheck }, this.notices);
+    this.devinSetup = options.devinSetup === undefined ? undefined : new DevinSetup(options.devinSetup);
   }
 
   /** Settles once the launch update check finished; for tests and tools. */
@@ -684,6 +689,11 @@ export class T3AcpAgent {
     const devinCapabilities = this.devin.initialize(params);
     // Every client hears about a newer adapter, once per version; the check never delays this reply.
     this.updateCheckDone = this.updateCheck.begin();
+    // Devin: in the background; a change shows as a notice like the update check's.
+    void this.devinSetup?.sync().then((report) => {
+      const message = setupNotice(report);
+      if (message !== undefined) this.notices.offer({ id: `devin-setup:${Date.now()}`, level: "info", message });
+    });
     return {
       protocolVersion: 1,
       agentCapabilities: {
