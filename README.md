@@ -143,6 +143,8 @@ npm test        # builds, then runs the unit tests against a fake T3 server
 npm run smoke   # end-to-end check against your real local T3 server; archives the thread it creates
 ```
 
+Everything specific to Devin Desktop lives in [`src/devin/`](src/devin/) (its private `cognition.ai/*` extensions, the health check, and the edit hand-off to the extension) and [`extension/`](extension/). The rest of the adapter reaches it only through `DevinSupport`, which does nothing for other editors, so keep new Devin-only features inside that folder.
+
 ## Not done yet
 
 - Rewinding to an earlier message from Lathe and Zed (their rewind is local-only; Devin's Revert does it).
