@@ -3349,6 +3349,47 @@ test("Devin's revert rewinds only the conversation where T3 can't restore files"
   );
 });
 
+test("Devin's revert preview predicts T3's refusal when another thread works in an overlapping folder", async () => {
+  const fake = new FakeT3();
+  revertableThread(fake);
+  const worktree = path.join(fake.workspace, "repo");
+  mkdirSync(worktree);
+  fake.projection.thread = { id: "t-rev", worktreePath: worktree };
+  fake.shellThreads.push(
+    // This thread's idle subagent and side chat in the same folder don't count, nor does another project's thread.
+    shellThread("sub", { worktreePath: worktree, activeRunId: null, lineage: { parentThreadId: "t-rev", relationshipToParent: "subagent" } }),
+    shellThread("side", { worktreePath: worktree, activeRunId: null, lineage: { parentThreadId: "t-rev", sideChat: true } }),
+    shellThread("elsewhere", { worktreePath: path.join(os.tmpdir(), "somewhere-else") }),
+    shellThread("gone", { deletedAt: "2026-12-01T00:00:00.000Z" }),
+    // Like T3, a folder that no longer exists, and a sibling whose name only starts the same, don't overlap.
+    shellThread("vanished", { worktreePath: path.join(worktree, "removed") }),
+    shellThread("sibling", { worktreePath: `${worktree}-2` }),
+  );
+  mkdirSync(`${worktree}-2`);
+  await withAgent(
+    fake,
+    async (context) => {
+      await loadDevinThread(context, fake);
+      const isolated = (await context.request("_cognition.ai/revert/preview", { sessionId: "t-rev", userMessageId: "msg-1" })) as Record<string, unknown>;
+      assert.equal((isolated.fileActions as unknown[]).length, 2);
+
+      // A thread in a folder inside this one, or at the project's root holding it: T3 would refuse the restore.
+      mkdirSync(path.join(worktree, "inner"));
+      fake.shellThreads.push(shellThread("inner", { worktreePath: path.join(worktree, "inner") }));
+      const inner = (await context.request("_cognition.ai/revert/preview", { sessionId: "t-rev", userMessageId: "msg-1" })) as Record<string, unknown>;
+      assert.deepEqual(inner.fileActions, []);
+      fake.shellThreads.pop();
+      fake.shellThreads.push(shellThread("at-root"));
+      const shared = (await context.request("_cognition.ai/revert/preview", { sessionId: "t-rev", userMessageId: "msg-1" })) as Record<string, unknown>;
+      assert.deepEqual(shared.fileActions, []);
+      assert.match(String((shared.irreversibleWarnings as Array<{ description: string }>)[0]?.description), /another thread works in/);
+      await context.request("_cognition.ai/revert/execute", { sessionId: "t-rev", userMessageId: "msg-2" });
+      assert.equal(fake.rollbacks[0]?.restoreFiles, false);
+    },
+    { devin: true },
+  );
+});
+
 test("Devin's revert names steps by node id per action, survives a dropped check, and holds prompts meanwhile", async () => {
   const fake = new FakeT3();
   revertableThread(fake);

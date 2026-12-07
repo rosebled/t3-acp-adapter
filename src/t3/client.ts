@@ -51,6 +51,8 @@ export interface T3ThreadShell {
     readonly workflowStep?: boolean;
   } | null;
   readonly latestUserMessageAt?: string | null;
+  /** The run going on now, if any. */
+  readonly activeRunId?: string | null;
   readonly updatedAt?: string;
   readonly archivedAt?: string | null;
   readonly deletedAt?: string | null;
@@ -116,6 +118,15 @@ export async function canonicalPath(input: string): Promise<string> {
     return await fs.realpath(input);
   } catch {
     return path.resolve(input);
+  }
+}
+
+/** The folder's real path, or undefined when it doesn't exist (or can't be read). */
+export async function existingPath(input: string): Promise<string | undefined> {
+  try {
+    return await fs.realpath(input);
+  } catch {
+    return undefined;
   }
 }
 

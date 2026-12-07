@@ -10,6 +10,7 @@ import { ServerAuth } from "./t3/auth.js";
 import {
   T3Client,
   canonicalPath,
+  existingPath,
   findProjectForCwd,
   isActiveRunStatus,
   isListedThread,
@@ -48,7 +49,7 @@ import {
   type T3Provider,
 } from "./t3/models.js";
 import type { RpcStream } from "./t3/socket.js";
-import { filesChangedAfter, revertSteps, type RevertFile, type RevertStep } from "./t3/revert.js";
+import { filesChangedAfter, restoreOverlap, revertSteps, type RevertFile, type RevertStep } from "./t3/revert.js";
 
 type RunOutcome = "completed" | "failed" | "cancelled";
 
@@ -2733,13 +2734,35 @@ export class T3AcpAgent {
     const { steps, projection } = await this.revertStepsOf(session);
     const step = this.findRevertStep(steps, params, "revert");
     const { files } = filesChangedAfter(projection, step.turnCount);
-    if (!step.canRestoreFiles || !hasOwnFolder(projection)) {
-      const reason = step.canRestoreFiles
-        ? "T3 restores files only for a thread with its own worktree, so only the conversation is rewound; files stay as they are."
-        : "T3 has no snapshot of your files from before this message, so only the conversation is rewound; files stay as they are.";
-      return { fileActions: [], conflicts: [], irreversibleWarnings: files.length === 0 ? [] : [{ toolName: "T3 Code", description: reason }] };
+    if (files.length === 0) return { fileActions: [], conflicts: [], irreversibleWarnings: [] };
+    const blocked = step.canRestoreFiles
+      ? await this.fileRestoreBlocked(session, projection)
+      : "T3 has no snapshot of your files from before this message, so only the conversation is rewound; files stay as they are.";
+    if (blocked !== undefined) {
+      return { fileActions: [], conflicts: [], irreversibleWarnings: [{ toolName: "T3 Code", description: blocked }] };
     }
     return { fileActions: files.map(devinFileAction), conflicts: [], irreversibleWarnings: [] };
+  }
+
+  /**
+   * Why T3 would refuse to restore files for this thread, as the preview tells the user; undefined when
+   * it should restore them. T3 restores only in a folder of the thread's own that no other thread works in.
+   */
+  private async fileRestoreBlocked(session: SessionState, projection: unknown): Promise<string | undefined> {
+    if (!hasOwnFolder(projection)) {
+      return "T3 restores files only for a thread with its own worktree, so only the conversation is rewound; files stay as they are.";
+    }
+    const worktreePath = (projection as { thread: { worktreePath: string } }).thread.worktreePath;
+    let overlap: string | undefined;
+    try {
+      overlap = await restoreOverlap(threadOf(session), worktreePath, await this.client.shell(), canonicalPath, existingPath);
+    } catch (error) {
+      // T3 still refuses an overlapping restore itself.
+      debug(`could not check other threads' folders: ${describeError(error)}`);
+      return undefined;
+    }
+    if (overlap === undefined) return undefined;
+    return `T3 restores files only where no other T3 thread works, and another thread works in ${overlap}, so only the conversation is rewound; files stay as they are.`;
   }
 
   /** Waits for a run Devin just stopped to end: T3 rewinds only settled history. */
@@ -2767,7 +2790,8 @@ export class T3AcpAgent {
       this.ensureOpen(session);
       const step = this.findRevertStep(steps, params, "revert");
       const threadId = threadOf(session);
-      const restoreFiles = params.skipFileUndo !== true && step.canRestoreFiles && hasOwnFolder(projection);
+      const restoreFiles = params.skipFileUndo !== true && step.canRestoreFiles && (await this.fileRestoreBlocked(session, projection)) === undefined;
+      this.ensureOpen(session);
       const files = restoreFiles ? filesChangedAfter(projection, step.turnCount).files : [];
       info(`rewinding T3 thread ${threadId} to before message ${step.userMessageId}${restoreFiles ? " with files" : ""}`);
       let commandId: string;

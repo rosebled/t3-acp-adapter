@@ -4,6 +4,10 @@
  * `deriveRevertTurnCountByUserMessageId`), worked out from a thread projection.
  */
 
+import path from "node:path";
+
+import type { T3Shell, T3ThreadShell } from "./client.js";
+
 export interface RevertFile {
   readonly path: string;
   /** As git reports it: added, modified, deleted, renamed, … */
@@ -183,4 +187,59 @@ export function filesChangedAfter(projection: unknown, turnCount: number): { fil
     }
   }
   return { files: [...byPath.values()], more };
+}
+
+/** Whether `parent` is `child` or one of its folders. */
+function containsFolder(parent: string, child: string): boolean {
+  const relative = path.relative(parent, child);
+  return relative === "" || (!path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(`..${path.sep}`));
+}
+
+/** Whether `candidate` is a subagent of `threadId`, directly or through other subagents. */
+function isSubagentOf(candidate: T3ThreadShell, threadId: string, threadsById: ReadonlyMap<string, T3ThreadShell>): boolean {
+  const seen = new Set<string>();
+  let current: T3ThreadShell | undefined = candidate;
+  while (current !== undefined && !seen.has(current.id)) {
+    seen.add(current.id);
+    const lineage = current.lineage;
+    if (lineage?.relationshipToParent !== "subagent" || lineage.parentThreadId == null) return false;
+    if (lineage.parentThreadId === threadId) return true;
+    current = threadsById.get(lineage.parentThreadId);
+  }
+  return false;
+}
+
+/**
+ * Another thread's folder that overlaps `worktreePath`, the reason T3 refuses to restore files for
+ * `threadId` (server `isCheckpointRestoreIsolated`, with "File restore requires an isolated worktree").
+ * A simplified copy, so the editor can say up front that only the conversation goes back: it checks each
+ * other thread's folder (its project's root when it has none of its own) that still exists, and skips this thread's idle
+ * subagents and side chats in the same folder, which T3 mostly allows. When it misses a case, T3's own
+ * refusal still stops the restore.
+ */
+export async function restoreOverlap(
+  threadId: string,
+  worktreePath: string,
+  shell: T3Shell,
+  resolveOwn: (folder: string) => Promise<string>,
+  resolveOther: (folder: string) => Promise<string | undefined>,
+): Promise<string | undefined> {
+  const own = await resolveOwn(worktreePath);
+  const threadsById = new Map(shell.threads.map((thread) => [thread.id, thread]));
+  const roots = new Map(shell.projects.map((project) => [project.id, project.workspaceRoot]));
+  const checked = new Set<string>();
+  for (const other of shell.threads) {
+    if (other.id === threadId || other.deletedAt != null) continue;
+    const idle = other.activeRunId == null;
+    if (idle && other.worktreePath === worktreePath && (other.lineage?.sideChat === true || isSubagentOf(other, threadId, threadsById))) continue;
+    const folder = other.worktreePath == null || other.worktreePath === "" ? roots.get(other.projectId) : other.worktreePath;
+    // A deleted project isn't in the shell; T3 still checks its root, and refuses itself if that overlaps.
+    if (folder === undefined) continue;
+    if (checked.has(folder)) continue;
+    checked.add(folder);
+    // Like T3, a folder that no longer exists overlaps nothing.
+    const resolved = await resolveOther(folder);
+    if (resolved !== undefined && (containsFolder(resolved, own) || containsFolder(own, resolved))) return folder;
+  }
+  return undefined;
 }
