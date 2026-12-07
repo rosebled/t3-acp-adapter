@@ -48,6 +48,7 @@ import {
   type T3Provider,
 } from "./t3/models.js";
 import type { RpcStream } from "./t3/socket.js";
+import { filesChangedAfter, revertSteps, type RevertFile, type RevertStep } from "./t3/revert.js";
 
 type RunOutcome = "completed" | "failed" | "cancelled";
 
@@ -72,6 +73,9 @@ export type T3Api = Pick<
   | "turnItem"
   | "attachmentImage"
   | "providerCatalog"
+  | "threadProjection"
+  | "rollbackThread"
+  | "forkThread"
   | "close"
 >;
 
@@ -129,6 +133,87 @@ function parseSetTitle(params: unknown): acpUnstable.SetSessionTitleRequest {
     throw new acp.RequestError(-32602, "session/set_title needs a sessionId and a title.");
   }
   return { sessionId: params.sessionId, title: params.title };
+}
+
+/**
+ * Devin Desktop's private ACP extension for "Revert to message" and "Fork from message"
+ * (read from its bundled client, undocumented). Used only when Devin's initialize opts in.
+ */
+const DEVIN_REVERT = {
+  listSteps: "_cognition.ai/revert/listSteps",
+  preview: "_cognition.ai/revert/preview",
+  execute: "_cognition.ai/revert/execute",
+  forkFromStep: "_cognition.ai/revert/forkFromStep",
+  stepsUpdated: "_cognition.ai/revert/stepsUpdated",
+  historyRewound: "_cognition.ai/revert/historyRewound",
+} as const;
+/** The id Devin gives each prompt; its revert requests name the message by it. */
+const DEVIN_MESSAGE_ID = "cognition.ai/clientMessageId";
+/** When an update happened; Devin shows it on the entry, which matters for replayed history. */
+const DEVIN_TIMESTAMP = "cognition.ai/timestamp";
+
+/** Waits without keeping the process alive. */
+function pause(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms).unref());
+}
+
+/** When T3 made an item: its start, else its last change. */
+function itemTime(item: Record<string, unknown>): string | undefined {
+  const time = typeof item.startedAt === "string" ? item.startedAt : item.updatedAt;
+  return typeof time === "string" && !Number.isNaN(Date.parse(time)) ? time : undefined;
+}
+
+/** What revert and fork read from a T3 thread. */
+const REVERT_FIELDS = ["runs", "messages", "checkpoints", "checkpointScopes"] as const;
+const ROLLBACK_TIMEOUT_MS = 120_000;
+const REVERT_SETTLE_MS = 15_000;
+const FORK_VISIBLE_TIMEOUT_MS = 15_000;
+
+interface RevertTarget {
+  sessionId: string;
+  stepId?: string;
+  userMessageId?: string;
+  targetNodeId?: number;
+  force?: boolean;
+  skipFileUndo?: boolean;
+}
+
+function parseRevertTarget(params: unknown): RevertTarget {
+  if (!isObject(params) || typeof params.sessionId !== "string") {
+    throw new acp.RequestError(-32602, "A revert request needs a sessionId.");
+  }
+  return {
+    sessionId: params.sessionId,
+    ...(typeof params.stepId === "string" ? { stepId: params.stepId } : {}),
+    ...(typeof params.userMessageId === "string" ? { userMessageId: params.userMessageId } : {}),
+    ...(typeof params.targetNodeId === "number" ? { targetNodeId: params.targetNodeId } : {}),
+    ...(params.force === true ? { force: true } : {}),
+    ...(params.skipFileUndo === true ? { skipFileUndo: true } : {}),
+  };
+}
+
+/** A step as Devin's revert UI lists it; its message id is T3's, which replayed messages carry. */
+function devinStep(step: RevertStep, index: number): Record<string, unknown> {
+  return {
+    stepId: step.userMessageId,
+    stepNumber: index,
+    kind: "prompt",
+    userMessageId: step.userMessageId,
+    revertTargetNodeId: step.turnCount,
+    forkTargetNodeId: step.runOrdinal,
+    summary: step.summary,
+  };
+}
+
+/** Whether the thread runs in a folder of its own; T3 never restores files in the shared project folder. */
+function hasOwnFolder(projection: unknown): boolean {
+  return isObject(projection) && isObject(projection.thread) && typeof projection.thread.worktreePath === "string" && projection.thread.worktreePath !== "";
+}
+
+/** Devin's file action for a file a rewind puts back; only the path is shown, so contents stay empty. */
+function devinFileAction(file: RevertFile): Record<string, unknown> {
+  const kind = file.kind === "added" ? { type: "delete" } : file.kind === "deleted" ? { type: "recreate", originalContent: "" } : { type: "restore", originalContent: "" };
+  return { path: file.path, kind, diffStats: { insertions: file.additions, deletions: file.deletions } };
 }
 
 function sameSelection(left: ModelSelection, right: ModelSelection): boolean {
@@ -305,6 +390,14 @@ interface SessionState {
   runsAtSleep: Set<string> | undefined;
   /** Bumped by every watch; a subscription from an older one is dropped. */
   watchGeneration: number;
+  /** Sends Devin the revert steps once runs settle, batched. */
+  revertStepsTimer: NodeJS.Timeout | undefined;
+  /** Bumped by each step listing and rewind, so an older listing that resolves late is dropped. */
+  revertStepsGeneration: number;
+  /** Set while a rewind runs: prompts and a second rewind wait for it to finish. */
+  rewinding: boolean;
+  /** While history is replayed, when T3 made the item being shown; Devin shows it as the entry's time. */
+  replayTime: string | undefined;
 }
 
 /** The folder a new thread for `cwd` runs in: the project's root when `cwd` is that root, else `cwd` itself. */
@@ -380,6 +473,10 @@ function createSessionState(
     dormantTimer: undefined,
     runsAtSleep: undefined,
     watchGeneration: 0,
+    revertStepsTimer: undefined,
+    revertStepsGeneration: 0,
+    rewinding: false,
+    replayTime: undefined,
   };
 }
 
@@ -398,6 +495,8 @@ export interface AgentOptions {
   readonly ignoreReplayedChoicesMs?: number;
   /** How long T3's titles are held back waiting for the echo of an editor rename. */
   readonly titleSettleMs?: number;
+  /** How often a rewind or fork checks whether T3 has applied it. */
+  readonly rollbackPollMs?: number;
 }
 
 const DEFAULT_IGNORE_REPLAYED_CHOICES_MS = 1_500;
@@ -530,6 +629,10 @@ export class T3AcpAgent {
   private acceptsSubagents = false;
   /** The editor shows ACP forms (elicitation), so T3's questions can be answered there. */
   private acceptsForms = false;
+  /** Devin Desktop's revert extension: "Revert to message" and "Fork from message" map to T3's rewind and fork. */
+  private devinRevert = false;
+  /** Devin Desktop (its private `cognition.ai/*` flags): replayed history carries T3's own times. */
+  private devinClient = false;
   private runningFetches = 0;
   /** Provider command lists by provider and folder, shared by sessions. */
   private readonly catalogs = new Map<string, { at: number; fetch: Promise<T3ProviderCatalog | undefined> }>();
@@ -560,18 +663,28 @@ export class T3AcpAgent {
     app.onRequest(SET_TITLE_METHOD, { parse: parseSetTitle }, (context) => this.setTitle(context.params));
     app.onRequest(acp.methods.agent.session.setConfigOption, (context) => this.setConfigOption(context.params));
     app.onNotification(acp.methods.agent.session.cancel, (context) => this.cancel(context.params));
+    app.onRequest(DEVIN_REVERT.listSteps, { parse: parseRevertTarget }, (context) => this.listRevertSteps(context.params));
+    app.onRequest(DEVIN_REVERT.preview, { parse: parseRevertTarget }, (context) => this.previewRevert(context.params));
+    app.onRequest(DEVIN_REVERT.execute, { parse: parseRevertTarget }, (context) => this.executeRevert(context.params));
+    app.onRequest(DEVIN_REVERT.forkFromStep, { parse: parseRevertTarget }, (context) => this.forkFromStep(context.params));
     return app;
   }
 
   private initialize(params: acp.InitializeRequest): acp.InitializeResponse {
     this.acceptsSubagents = params.clientCapabilities?.subagents != null;
     this.acceptsForms = params.clientCapabilities?.elicitation?.form != null;
+    const clientMeta = params.clientCapabilities?._meta;
+    this.devinRevert = isObject(clientMeta) && clientMeta["cognition.ai/revert"] === true;
+    this.devinClient = isObject(clientMeta) && Object.keys(clientMeta).some((key) => key.startsWith("cognition.ai/"));
     return {
       protocolVersion: 1,
       agentCapabilities: {
         loadSession: true,
         promptCapabilities: { image: true, audio: false, embeddedContext: true },
         sessionCapabilities: { list: {}, resume: {}, close: {}, title: {} } as acp.SessionCapabilities,
+        ...(this.devinRevert
+          ? { _meta: { "cognition.ai/revert": true, "cognition.ai/revertByUserMessageId": true, "cognition.ai/revertHistoryRewound": true } }
+          : {}),
       },
       agentInfo: { name: "t3-acp-adapter", version: "0.1.0" },
     };
@@ -928,6 +1041,7 @@ export class T3AcpAgent {
     this.withdrawApprovals(session);
     if (session.lostTimer !== undefined) clearTimeout(session.lostTimer);
     if (session.retryTimer !== undefined) clearTimeout(session.retryTimer);
+    if (session.revertStepsTimer !== undefined) clearTimeout(session.revertStepsTimer);
     // A prompt still waiting ends now rather than never.
     const active = session.active;
     if (active !== undefined) this.failIfOpen(session, active, reason);
@@ -1340,6 +1454,7 @@ export class T3AcpAgent {
     if (session.active !== undefined) {
       throw new acp.RequestError(-32603, "A T3 run is already active in this session.");
     }
+    if (session.rewinding) throw new acp.RequestError(-32603, "The thread is being rewound; send the message once that finishes.");
     const text = withSkillMention(promptFromBlocks(params.prompt, readSavedFile), session.commands);
     let images: ImageUpload[];
     try {
@@ -1358,7 +1473,8 @@ export class T3AcpAgent {
     if (session.active !== undefined) {
       throw new acp.RequestError(-32603, "A T3 run is already active in this session.");
     }
-    const active = createTurnView(randomUUID());
+    if (session.rewinding) throw new acp.RequestError(-32603, "The thread is being rewound; send the message once that finishes.");
+    const active = createTurnView(this.promptMessageId(session, params));
     session.active = active;
     session.ownMessageIds.add(active.messageId);
     if (session.connectionLost) this.armLostTimer(session);
@@ -1566,6 +1682,7 @@ export class T3AcpAgent {
       }
     }
     session.snapshotSeen = true;
+    this.scheduleRevertSteps(session);
     for (const waiter of session.snapshotWaiters.splice(0)) waiter();
     if (session.subagent !== undefined) this.settleChildWatch(session, 0);
   }
@@ -1598,11 +1715,13 @@ export class T3AcpAgent {
           view.runId = runId;
           views.set(key, view);
         }
+        session.replayTime = itemTime(item as Record<string, unknown>);
         if (item.type === "user_message") this.mirrorUserMessage(session, view, item as T3TurnItem & { messageId?: unknown });
         else this.handleTurnItem(session, view, item);
       }
     } finally {
       session.muted = false;
+      session.replayTime = undefined;
     }
     for (const [key, view] of views) {
       if (history === "replay") session.historyViews.push(view);
@@ -1623,6 +1742,7 @@ export class T3AcpAgent {
     if (isObject(payload) && typeof payload.id === "string" && typeof payload.status === "string") {
       session.runs.set(payload.id, payload.status);
       if (terminalOutcome(payload.status) !== undefined) this.settleRunApprovals(session, payload.id);
+      if (terminalOutcome(payload.status) !== undefined || payload.status === "rolled_back") this.scheduleRevertSteps(session);
       if (session.subagent !== undefined) this.settleChildWatch(session, CHILD_SETTLE_MS);
     }
   }
@@ -1767,6 +1887,8 @@ export class T3AcpAgent {
         sessionUpdate: "user_message_chunk",
         content: { type: "text", text: delta },
         ...(typeof item.id === "string" ? { messageId: item.id } : {}),
+        // Devin offers "Revert to message" on a message that carries the id its steps list.
+        ...(this.devinRevert && typeof item.messageId === "string" ? { _meta: { [DEVIN_MESSAGE_ID]: item.messageId } } : {}),
       });
     }
     this.mirrorUserImages(session, item);
@@ -1787,6 +1909,7 @@ export class T3AcpAgent {
     if (session.muted) return;
     const messageId = item.id;
     const signal = session.closing.signal;
+    const meta = this.devinMeta(session, (item as { messageId?: unknown }).messageId);
     // Fetched now, in parallel, but sent in order: later updates wait behind them. Closing the
     // session ends the fetches, so a load or prompt waiting on the chain isn't held up.
     const fetched = images.map((image) =>
@@ -1804,6 +1927,7 @@ export class T3AcpAgent {
           sessionUpdate: "user_message_chunk",
           content: content ?? { type: "text", text: `\n[Image: ${image.name}]` },
           messageId,
+          ...(meta === undefined ? {} : { _meta: meta }),
         };
         await session.client.notify(acp.methods.client.session.update, { sessionId: session.sessionId, update }).catch((error: unknown) => {
           warn(`could not send an ACP update: ${describeError(error)}`);
@@ -2500,6 +2624,9 @@ export class T3AcpAgent {
   /** Updates go out in order per session, including ones sent between prompts. */
   private notifyUpdate(session: SessionState, update: acp.SessionUpdate): void {
     if (session.muted || session.closed) return;
+    if (this.devinClient && session.replayTime !== undefined) {
+      update = { ...update, _meta: { ...(update._meta ?? {}), [DEVIN_TIMESTAMP]: session.replayTime } } as acp.SessionUpdate;
+    }
     const notification: acp.SessionNotification = { sessionId: session.sessionId, update };
     session.notifications = session.notifications
       // Updates queued before the session closed are dropped too.
@@ -2532,6 +2659,203 @@ export class T3AcpAgent {
     }
     info(`run finished: ${outcome}`);
     active.resolveOutcome(outcome);
+  }
+
+  /** The `_meta` Devin reads on a replayed user message: its id (for revert) and T3's time for it. */
+  private devinMeta(session: SessionState, messageId: unknown): Record<string, unknown> | undefined {
+    const meta: Record<string, unknown> = {};
+    if (this.devinRevert && typeof messageId === "string") meta[DEVIN_MESSAGE_ID] = messageId;
+    if (this.devinClient && session.replayTime !== undefined) meta[DEVIN_TIMESTAMP] = session.replayTime;
+    return Object.keys(meta).length === 0 ? undefined : meta;
+  }
+
+  /** The T3 message id for a prompt: Devin's own id for it, so its revert requests name T3's message. */
+  private promptMessageId(session: SessionState, params: acp.PromptRequest): string {
+    const devinId = isObject(params._meta) ? params._meta[DEVIN_MESSAGE_ID] : undefined;
+    if (this.devinRevert && typeof devinId === "string" && /^[\w.:-]{1,128}$/.test(devinId) && !session.ownMessageIds.has(devinId)) return devinId;
+    return randomUUID();
+  }
+
+  private revertSession(sessionId: string): SessionState {
+    if (!this.devinRevert) throw acp.RequestError.methodNotFound(DEVIN_REVERT.listSteps);
+    const session = this.sessions.get(sessionId);
+    if (session === undefined || session.closed) throw new acp.RequestError(-32602, `Unknown session ${sessionId}.`);
+    return session;
+  }
+
+  private async revertStepsOf(session: SessionState): Promise<{ steps: RevertStep[]; projection: unknown }> {
+    // Subagent threads are rewound with their parent, and a thread not yet created has no history.
+    if (session.subagent !== undefined || session.threadId === undefined) return { steps: [], projection: undefined };
+    const projection = await this.client.threadProjection(session.threadId, REVERT_FIELDS);
+    return { steps: revertSteps(projection), projection };
+  }
+
+  /** The step a request names: by message id, else step id, else the node id the steps list for that action. */
+  private findRevertStep(steps: ReadonlyArray<RevertStep>, target: RevertTarget, action: "revert" | "fork"): RevertStep {
+    const step =
+      target.userMessageId !== undefined
+        ? steps.find((candidate) => candidate.userMessageId === target.userMessageId)
+        : target.stepId !== undefined
+          ? steps.find((candidate) => candidate.userMessageId === target.stepId)
+          : target.targetNodeId !== undefined
+            ? steps.find((candidate) => (action === "fork" ? candidate.runOrdinal : candidate.turnCount) === target.targetNodeId)
+            : undefined;
+    if (step === undefined) throw new acp.RequestError(-32602, "T3 can't rewind to this message: it isn't settled yet, or T3 has no checkpoint before it.");
+    return step;
+  }
+
+  private async listRevertSteps(params: RevertTarget): Promise<Record<string, unknown>> {
+    const session = this.revertSession(params.sessionId);
+    const { steps } = await this.revertStepsOf(session);
+    return { steps: steps.map(devinStep) };
+  }
+
+  /** Re-sends the steps after runs settle or a rewind, so new messages get Devin's revert button. */
+  private scheduleRevertSteps(session: SessionState): void {
+    if (!this.devinRevert || session.subagent !== undefined || session.revertStepsTimer !== undefined) return;
+    const timer = setTimeout(() => {
+      session.revertStepsTimer = undefined;
+      if (session.closed) return;
+      const generation = ++session.revertStepsGeneration;
+      this.revertStepsOf(session)
+        .then(({ steps }) => {
+          if (generation !== session.revertStepsGeneration) return;
+          this.notifyExtension(session, DEVIN_REVERT.stepsUpdated, { sessionId: session.sessionId, steps: steps.map(devinStep) });
+        })
+        .catch((error: unknown) => debug(`could not list revert steps: ${describeError(error)}`));
+    }, 300);
+    timer.unref();
+    session.revertStepsTimer = timer;
+  }
+
+  private async previewRevert(params: RevertTarget): Promise<Record<string, unknown>> {
+    const session = this.revertSession(params.sessionId);
+    const { steps, projection } = await this.revertStepsOf(session);
+    const step = this.findRevertStep(steps, params, "revert");
+    const { files } = filesChangedAfter(projection, step.turnCount);
+    if (!step.canRestoreFiles || !hasOwnFolder(projection)) {
+      const reason = step.canRestoreFiles
+        ? "T3 restores files only for a thread with its own worktree, so only the conversation is rewound; files stay as they are."
+        : "T3 has no snapshot of your files from before this message, so only the conversation is rewound; files stay as they are.";
+      return { fileActions: [], conflicts: [], irreversibleWarnings: files.length === 0 ? [] : [{ toolName: "T3 Code", description: reason }] };
+    }
+    return { fileActions: files.map(devinFileAction), conflicts: [], irreversibleWarnings: [] };
+  }
+
+  /** Waits for a run Devin just stopped to end: T3 rewinds only settled history. */
+  private async settleForRevert(session: SessionState): Promise<void> {
+    const deadline = Date.now() + REVERT_SETTLE_MS;
+    const busy = () => session.active !== undefined || [...session.runs.values()].some((status) => isActiveRunStatus(status));
+    while (busy() && !session.closed && Date.now() < deadline) await pause(100);
+    this.ensureOpen(session);
+    if (busy()) throw new acp.RequestError(-32603, "A T3 run is still going; stop it before reverting.");
+  }
+
+  private ensureOpen(session: SessionState): void {
+    if (session.closed) throw new acp.RequestError(-32603, "The session was closed.");
+  }
+
+  private async executeRevert(params: RevertTarget): Promise<Record<string, unknown>> {
+    const session = this.revertSession(params.sessionId);
+    if (session.rewinding) throw new acp.RequestError(-32603, "A rewind of this thread is already running.");
+    session.rewinding = true;
+    try {
+      // A session still being reopened rewinds after its history is in.
+      await session.ready;
+      await this.settleForRevert(session);
+      const { steps, projection } = await this.revertStepsOf(session);
+      this.ensureOpen(session);
+      const step = this.findRevertStep(steps, params, "revert");
+      const threadId = threadOf(session);
+      const restoreFiles = params.skipFileUndo !== true && step.canRestoreFiles && hasOwnFolder(projection);
+      const files = restoreFiles ? filesChangedAfter(projection, step.turnCount).files : [];
+      info(`rewinding T3 thread ${threadId} to before message ${step.userMessageId}${restoreFiles ? " with files" : ""}`);
+      let commandId: string;
+      try {
+        commandId = await this.client.rollbackThread(threadId, step.scopeId, step.checkpointId, restoreFiles);
+      } catch (error) {
+        const reason = describeError(error);
+        // T3 restores files only where no other thread works; its message names its own UI's option.
+        if (restoreFiles && /isolated worktree/i.test(reason)) {
+          throw new acp.RequestError(-32603, "T3 can't restore files here because other threads work in this folder. Untick \"Apply these reverts\" to rewind only the conversation.");
+        }
+        throw new acp.RequestError(-32603, reason);
+      }
+      await this.waitForRollback(session, threadId, step.runId, commandId);
+      // A step listing started before the rewind must not bring the removed messages back.
+      session.revertStepsGeneration += 1;
+      this.notifyExtension(session, DEVIN_REVERT.historyRewound, {
+        sessionId: session.sessionId,
+        revertTargetNodeId: step.turnCount,
+        firstRemovedUserMessageId: step.userMessageId,
+      });
+      this.scheduleRevertSteps(session);
+      await session.notifications;
+      return { forkedSessionId: session.sessionId, outcomes: files.map((file) => ({ path: file.path, status: "success" })) };
+    } finally {
+      session.rewinding = false;
+    }
+  }
+
+  /** T3 applies a rewind after accepting it; done once the message's run is rolled back. */
+  private async waitForRollback(session: SessionState, threadId: string, runId: string, commandId: string): Promise<void> {
+    const deadline = Date.now() + ROLLBACK_TIMEOUT_MS;
+    for (;;) {
+      this.ensureOpen(session);
+      // T3 already took the rewind, so a dropped connection is retried rather than reported as a failure.
+      const projection = await this.client.threadProjection(threadId, ["runs"]).catch((error: unknown) => {
+        debug(`could not check the rewind: ${describeError(error)}`);
+        return undefined;
+      });
+      if (isObject(projection)) {
+        const failure = isObject(projection.thread) ? projection.thread.rollbackFailure : undefined;
+        if (isObject(failure) && failure.requestId === commandId) {
+          throw new acp.RequestError(-32603, typeof failure.message === "string" ? failure.message : "T3 couldn't rewind the thread.");
+        }
+        const runs = Array.isArray(projection.runs) ? projection.runs : [];
+        if (runs.some((run) => isObject(run) && run.id === runId && run.status === "rolled_back")) return;
+      }
+      if (Date.now() >= deadline) throw new acp.RequestError(-32603, "Timed out waiting for T3 to rewind the thread.");
+      await pause(this.options.rollbackPollMs ?? 250);
+    }
+  }
+
+  /** Devin's "Fork from message": a new T3 thread with the history before that message. */
+  private async forkFromStep(params: RevertTarget): Promise<Record<string, unknown>> {
+    const session = this.revertSession(params.sessionId);
+    await session.ready;
+    const { steps } = await this.revertStepsOf(session);
+    this.ensureOpen(session);
+    const step = this.findRevertStep(steps, params, "fork");
+    if (step.previousRunId === undefined) {
+      throw new acp.RequestError(-32602, "There's nothing before the first message to fork; start a new chat instead.");
+    }
+    const targetThreadId = randomUUID();
+    await this.client.forkThread(threadOf(session), targetThreadId, step.previousRunId, session.title === undefined ? undefined : `${session.title} fork`);
+    // Devin opens the fork right away, and session/load needs T3 to list it.
+    const deadline = Date.now() + FORK_VISIBLE_TIMEOUT_MS;
+    const listed = () =>
+      this.client.shell().then(
+        (shell) => shell.threads.some((thread) => thread.id === targetThreadId),
+        () => false,
+      );
+    while (!(await listed())) {
+      this.ensureOpen(session);
+      if (Date.now() >= deadline) throw new acp.RequestError(-32603, "T3 created the fork, but it didn't show up in time. Open it from the session list.");
+      await pause(this.options.rollbackPollMs ?? 250);
+    }
+    this.listShell = undefined;
+    return { forkedSessionId: targetThreadId };
+  }
+
+  /** Extension notifications go out in order with the session's updates. */
+  private notifyExtension(session: SessionState, method: string, params: Record<string, unknown>): void {
+    if (session.closed) return;
+    session.notifications = session.notifications
+      .then(() => (session.closed ? undefined : session.client.notify(method, params)))
+      .catch((error: unknown) => {
+        warn(`could not send ${method}: ${describeError(error)}`);
+      });
   }
 
   private cancel(params: acp.CancelNotification): void {

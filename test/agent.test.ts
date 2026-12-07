@@ -68,6 +68,13 @@ class FakeT3 {
   readonly threadCommands: Array<Record<string, unknown>> = [];
   /** Runs inside a thread command before it resolves; throwing makes T3 reject the command. */
   onThreadCommand: (command: Record<string, unknown>) => void | Promise<void> = () => {};
+  /** What getThreadProjection returns (revert and fork read it). */
+  projection: Record<string, unknown> = {};
+  readonly projectionCalls: Array<{ threadId: string; fields: ReadonlyArray<string> }> = [];
+  readonly rollbacks: Array<{ threadId: string; scopeId: string; checkpointId: string; restoreFiles: boolean; commandId: string }> = [];
+  readonly forks: Array<{ sourceThreadId: string; targetThreadId: string; runId: string; title: string | undefined }> = [];
+  /** Applies an accepted rewind; by default T3 marks the rewound runs rolled back. */
+  onRollback: (rollback: { checkpointId: string; commandId: string }) => void = () => {};
 
   projectList(): Array<Record<string, unknown>> {
     return [{ id: "project-1", title: "Project", workspaceRoot: this.workspace, defaultModelSelection: this.projectDefault, deletedAt: this.projectDeletedAt }];
@@ -191,6 +198,20 @@ class FakeT3 {
         await this.turnItemGate;
         return this.fullItems.get(itemId);
       },
+      threadProjection: async (threadId: string, fields: ReadonlyArray<string>) => {
+        this.projectionCalls.push({ threadId, fields });
+        return structuredClone(this.projection);
+      },
+      rollbackThread: async (threadId: string, scopeId: string, checkpointId: string, restoreFiles: boolean) => {
+        const commandId = `rollback-${this.rollbacks.length + 1}`;
+        this.rollbacks.push({ threadId, scopeId, checkpointId, restoreFiles, commandId });
+        queueMicrotask(() => this.onRollback({ checkpointId, commandId }));
+        return commandId;
+      },
+      forkThread: async (sourceThreadId: string, targetThreadId: string, runId: string, title: string | undefined) => {
+        this.forks.push({ sourceThreadId, targetThreadId, runId, title });
+        setTimeout(() => this.shellThreads.push({ id: targetThreadId, projectId: "project-1", title: title ?? "fork" }), 20);
+      },
       close: () => {},
     } as unknown as T3Api;
   }
@@ -234,15 +255,17 @@ interface Editor {
   formAnswer: (request: acp.CreateElicitationRequest, signal: AbortSignal) => acp.CreateElicitationResponse | Promise<acp.CreateElicitationResponse>;
   /** Forms the adapter took back before they were answered. */
   formsWithdrawn: number;
+  /** Devin extension notifications (revert steps, history rewound), in order with `updates`. */
+  readonly extensions: Array<{ method: string; params: Record<string, unknown>; afterUpdates: number }>;
 }
 
 async function withAgent(
   fake: FakeT3,
   body: (context: acp.ClientContext, editor: Editor, agent: T3AcpAgent) => Promise<void>,
-  options: { reconnectGraceMs?: number; ignoreReplayedChoicesMs?: number; titleSettleMs?: number; subagents?: boolean; forms?: boolean } = {},
+  options: { reconnectGraceMs?: number; ignoreReplayedChoicesMs?: number; titleSettleMs?: number; subagents?: boolean; forms?: boolean; devin?: boolean } = {},
 ): Promise<void> {
-  const { subagents, forms, ...agentOptions } = options;
-  const agent = new T3AcpAgent({ ignoreReplayedChoicesMs: 0, ...agentOptions }, fake.api());
+  const { subagents, forms, devin, ...agentOptions } = options;
+  const agent = new T3AcpAgent({ ignoreReplayedChoicesMs: 0, rollbackPollMs: 5, ...agentOptions }, fake.api());
   const editor: Editor = {
     updates: [],
     notifications: [],
@@ -252,8 +275,14 @@ async function withAgent(
     forms: [],
     formsWithdrawn: 0,
     formAnswer: () => ({ action: "cancel" }),
+    extensions: [],
   };
   const app = acp.client({ name: "test-editor" });
+  for (const method of ["_cognition.ai/revert/stepsUpdated", "_cognition.ai/revert/historyRewound"]) {
+    app.onNotification(method, { parse: (params: unknown) => params as Record<string, unknown> }, (context) => {
+      editor.extensions.push({ method, params: context.params, afterUpdates: editor.updates.length });
+    });
+  }
   app.onNotification(acp.methods.client.session.update, (context) => {
     editor.updates.push(context.params.update);
     editor.notifications.push(context.params);
@@ -276,7 +305,11 @@ async function withAgent(
     await app.connectWith(agent.app(), async (context) => {
       await context.request(acp.methods.agent.initialize, {
         protocolVersion: 1,
-        clientCapabilities: { ...(subagents === true ? { subagents: {} } : {}), ...(forms === true ? { elicitation: { form: {} } } : {}) },
+        clientCapabilities: {
+          ...(subagents === true ? { subagents: {} } : {}),
+          ...(forms === true ? { elicitation: { form: {} } } : {}),
+          ...(devin === true ? { _meta: { "cognition.ai/revert": true } } : {}),
+        },
       });
       await body(context, editor, agent);
     });
@@ -3082,5 +3115,312 @@ test("a subagent's own view can't be renamed; its card follows the parent", asyn
       assert.ok(!fake.threadCommands.some((command) => command.type === "title"));
     },
     { subagents: true },
+  );
+});
+
+/** A thread of three settled runs: T3 snapshotted the start and run 1, but run 2's snapshot is missing. */
+function revertableThread(fake: FakeT3): void {
+  fake.shellThreads = [shellThread("t-rev", { title: "Rewind me" })];
+  const runs = [
+    { id: "run-1", ordinal: 1, userMessageId: "msg-1", status: "completed" },
+    { id: "run-2", ordinal: 2, userMessageId: "msg-2", status: "completed" },
+    { id: "run-3", ordinal: 3, userMessageId: "msg-3", status: "interrupted" },
+  ];
+  fake.runs = runs.map((run) => ({ ...run }));
+  fake.turnItems = runs.map((run, index) => ({
+    id: `u-${index + 1}`,
+    type: "user_message",
+    runId: run.id,
+    ordinal: index * 2,
+    status: "completed",
+    messageId: run.userMessageId,
+    text: `ask ${index + 1}`,
+    startedAt: `2026-12-0${index + 1}T10:00:00.000Z`,
+    updatedAt: "2026-12-06T10:00:00.000Z",
+  }));
+  fake.projection = {
+    thread: { id: "t-rev", worktreePath: "/work/t-rev" },
+    runs,
+    messages: runs.map((run, index) => ({ id: run.userMessageId, role: "user", text: `ask ${index + 1}\nmore detail` })),
+    checkpointScopes: [{ id: "root" }, { id: "repo", repositoryPath: "/elsewhere" }],
+    checkpoints: [
+      { id: "cp-0", scopeId: "root", runId: null, appRunOrdinal: null, ordinalWithinScope: 0, status: "ready", files: [] },
+      { id: "cp-1", scopeId: "root", runId: "run-1", appRunOrdinal: 1, ordinalWithinScope: 1, status: "ready", files: [{ path: "a.ts", kind: "added", additions: 3, deletions: 0 }] },
+      { id: "cp-2", scopeId: "root", runId: "run-2", appRunOrdinal: 2, ordinalWithinScope: 2, status: "missing", files: [{ path: "b.ts", kind: "modified", additions: 1, deletions: 1 }] },
+      { id: "cp-3", scopeId: "root", runId: "run-3", appRunOrdinal: 3, ordinalWithinScope: 3, status: "ready", files: [{ path: "a.ts", kind: "modified", additions: 1, deletions: 0 }] },
+      { id: "cp-r", scopeId: "repo", runId: "run-3", appRunOrdinal: 3, ordinalWithinScope: 1, status: "ready", files: [{ path: "x.ts", kind: "modified", additions: 1, deletions: 0 }] },
+    ],
+  };
+  // T3 marks every run after the checkpoint rolled back.
+  fake.onRollback = ({ checkpointId }) => {
+    const keep = Number(checkpointId.slice(3));
+    for (const run of fake.projection.runs as Array<Record<string, unknown>>) if ((run.ordinal as number) > keep) run.status = "rolled_back";
+  };
+}
+
+async function loadDevinThread(context: acp.ClientContext, fake: FakeT3): Promise<void> {
+  await context.request(acp.methods.agent.session.load, { sessionId: "t-rev", cwd: fake.workspace, mcpServers: [] });
+}
+
+test("revert is offered only to editors that send Devin's revert flag", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context) => {
+    const response = await context.request(acp.methods.agent.initialize, { protocolVersion: 1, clientCapabilities: {} });
+    assert.equal(response.agentCapabilities?._meta, undefined);
+    const sessionId = await newSession(context, fake);
+    await assert.rejects(context.request("_cognition.ai/revert/listSteps", { sessionId }), /not found/i);
+  });
+  await withAgent(
+    fake,
+    async (context) => {
+      const response = await context.request(acp.methods.agent.initialize, { protocolVersion: 1, clientCapabilities: { _meta: { "cognition.ai/revert": true } } });
+      assert.equal(response.agentCapabilities?._meta?.["cognition.ai/revert"], true);
+      assert.equal(response.agentCapabilities?._meta?.["cognition.ai/revertHistoryRewound"], true);
+    },
+    { devin: true },
+  );
+});
+
+test("Devin's revert steps follow T3's checkpoints, and replayed messages carry their ids", async () => {
+  const fake = new FakeT3();
+  revertableThread(fake);
+  await withAgent(
+    fake,
+    async (context, editor) => {
+      await loadDevinThread(context, fake);
+      const users = editor.updates.filter((update) => update.sessionUpdate === "user_message_chunk");
+      assert.deepEqual(
+        users.map((update) => update._meta?.["cognition.ai/clientMessageId"]),
+        ["msg-1", "msg-2", "msg-3"],
+      );
+      // Reopened history keeps T3's own times, which Devin shows on each message.
+      assert.deepEqual(
+        users.map((update) => update._meta?.["cognition.ai/timestamp"]),
+        ["2026-12-01T10:00:00.000Z", "2026-12-02T10:00:00.000Z", "2026-12-03T10:00:00.000Z"],
+      );
+      const listed = (await context.request("_cognition.ai/revert/listSteps", { sessionId: "t-rev" })) as { steps: Array<Record<string, unknown>> };
+      assert.deepEqual(listed.steps, [
+        { stepId: "msg-1", stepNumber: 0, kind: "prompt", userMessageId: "msg-1", revertTargetNodeId: 0, forkTargetNodeId: 1, summary: "ask 1" },
+        { stepId: "msg-2", stepNumber: 1, kind: "prompt", userMessageId: "msg-2", revertTargetNodeId: 1, forkTargetNodeId: 2, summary: "ask 2" },
+        { stepId: "msg-3", stepNumber: 2, kind: "prompt", userMessageId: "msg-3", revertTargetNodeId: 2, forkTargetNodeId: 3, summary: "ask 3" },
+      ]);
+      // The steps are also pushed once the history is in.
+      await waitFor(() => editor.extensions.some((entry) => entry.method === "_cognition.ai/revert/stepsUpdated"));
+    },
+    { devin: true },
+  );
+});
+
+test("a Devin prompt keeps its message id in T3", async () => {
+  const fake = new FakeT3();
+  await withAgent(
+    fake,
+    async (context) => {
+      const sessionId = await newSession(context, fake);
+      runOnDispatch(fake, "run-1", () => fake.emit({ type: "run.updated", payload: { id: "run-1", status: "completed" } }));
+      await context.request(acp.methods.agent.session.prompt, {
+        sessionId,
+        prompt: [{ type: "text", text: "hi" }],
+        _meta: { "cognition.ai/clientMessageId": "devin-msg-1" },
+      });
+      assert.equal(fake.dispatched[0]?.messageId, "devin-msg-1");
+    },
+    { devin: true },
+  );
+});
+
+test("Devin's revert preview lists the files a rewind puts back, or warns when only the conversation can go back", async () => {
+  const fake = new FakeT3();
+  revertableThread(fake);
+  await withAgent(
+    fake,
+    async (context) => {
+      await loadDevinThread(context, fake);
+      const toStart = (await context.request("_cognition.ai/revert/preview", { sessionId: "t-rev", userMessageId: "msg-1" })) as Record<string, unknown>;
+      assert.deepEqual(toStart, {
+        fileActions: [
+          // Added by a rewound run, so the rewind deletes it; the repository scope's x.ts isn't the thread's.
+          { path: "a.ts", kind: { type: "delete" }, diffStats: { insertions: 1, deletions: 0 } },
+          { path: "b.ts", kind: { type: "restore", originalContent: "" }, diffStats: { insertions: 1, deletions: 1 } },
+        ],
+        conflicts: [],
+        irreversibleWarnings: [],
+      });
+      const toMissing = (await context.request("_cognition.ai/revert/preview", { sessionId: "t-rev", userMessageId: "msg-3" })) as Record<string, unknown>;
+      assert.deepEqual(toMissing.fileActions, []);
+      assert.equal((toMissing.irreversibleWarnings as unknown[]).length, 1);
+      await assert.rejects(context.request("_cognition.ai/revert/preview", { sessionId: "t-rev", userMessageId: "nope" }), /can't rewind/);
+    },
+    { devin: true },
+  );
+});
+
+test("Devin's revert rewinds T3 to before the message, then cuts the editor's history", async () => {
+  const fake = new FakeT3();
+  revertableThread(fake);
+  await withAgent(
+    fake,
+    async (context, editor) => {
+      await loadDevinThread(context, fake);
+      const result = (await context.request("_cognition.ai/revert/execute", { sessionId: "t-rev", userMessageId: "msg-2" })) as Record<string, unknown>;
+      assert.deepEqual(fake.rollbacks.map(({ threadId, scopeId, checkpointId, restoreFiles }) => ({ threadId, scopeId, checkpointId, restoreFiles })), [
+        { threadId: "t-rev", scopeId: "root", checkpointId: "cp-1", restoreFiles: true },
+      ]);
+      assert.deepEqual(result, { forkedSessionId: "t-rev", outcomes: [{ path: "b.ts", status: "success" }, { path: "a.ts", status: "success" }] });
+      const rewound = editor.extensions.find((entry) => entry.method === "_cognition.ai/revert/historyRewound");
+      assert.deepEqual(rewound?.params, { sessionId: "t-rev", revertTargetNodeId: 1, firstRemovedUserMessageId: "msg-2" });
+
+      // Unticking "Apply these reverts" rewinds only the conversation.
+      await context.request("_cognition.ai/revert/execute", { sessionId: "t-rev", userMessageId: "msg-1", skipFileUndo: true });
+      assert.equal(fake.rollbacks[1]?.checkpointId, "cp-0");
+      assert.equal(fake.rollbacks[1]?.restoreFiles, false);
+    },
+    { devin: true },
+  );
+});
+
+test("a rewind T3 refuses fails Devin's revert with T3's reason", async () => {
+  const fake = new FakeT3();
+  revertableThread(fake);
+  fake.onRollback = ({ commandId }) => {
+    fake.projection.thread = { id: "t-rev", rollbackFailure: { requestId: commandId, message: "Snapshot is gone." } };
+  };
+  await withAgent(
+    fake,
+    async (context, editor) => {
+      await loadDevinThread(context, fake);
+      await assert.rejects(context.request("_cognition.ai/revert/execute", { sessionId: "t-rev", userMessageId: "msg-2" }), /Snapshot is gone/);
+      assert.equal(editor.extensions.some((entry) => entry.method === "_cognition.ai/revert/historyRewound"), false);
+    },
+    { devin: true },
+  );
+});
+
+test("Devin's fork copies the thread up to the message into a new T3 thread", async () => {
+  const fake = new FakeT3();
+  revertableThread(fake);
+  await withAgent(
+    fake,
+    async (context) => {
+      await loadDevinThread(context, fake);
+      const result = (await context.request("_cognition.ai/revert/forkFromStep", { sessionId: "t-rev", userMessageId: "msg-3" })) as { forkedSessionId: string };
+      assert.equal(fake.forks.length, 1);
+      assert.deepEqual({ ...fake.forks[0] }, { sourceThreadId: "t-rev", targetThreadId: result.forkedSessionId, runId: "run-2", title: "Rewind me fork" });
+      assert.ok(fake.shellThreads.some((thread) => thread.id === result.forkedSessionId), "the fork is listed before Devin opens it");
+      await assert.rejects(context.request("_cognition.ai/revert/forkFromStep", { sessionId: "t-rev", userMessageId: "msg-1" }), /first message/);
+    },
+    { devin: true },
+  );
+});
+
+test("Devin's revert rewinds only the conversation where T3 can't restore files", async () => {
+  const fake = new FakeT3();
+  revertableThread(fake);
+  // A thread in the shared project folder: T3 never restores files there.
+  fake.projection.thread = { id: "t-rev", worktreePath: null };
+  await withAgent(
+    fake,
+    async (context) => {
+      await loadDevinThread(context, fake);
+      const preview = (await context.request("_cognition.ai/revert/preview", { sessionId: "t-rev", userMessageId: "msg-1" })) as Record<string, unknown>;
+      assert.deepEqual(preview.fileActions, []);
+      assert.match(String((preview.irreversibleWarnings as Array<{ description: string }>)[0]?.description), /own worktree/);
+      await context.request("_cognition.ai/revert/execute", { sessionId: "t-rev", userMessageId: "msg-2" });
+      assert.equal(fake.rollbacks[0]?.restoreFiles, false);
+    },
+    { devin: true },
+  );
+
+  // T3 refuses a file restore when other threads share the folder; the editor says how to go on.
+  const shared = new FakeT3();
+  revertableThread(shared);
+  const api = shared.api() as unknown as Record<string, unknown>;
+  api.rollbackThread = async () => {
+    throw new Error("File restore requires an isolated worktree. This workspace may contain changes from another thread.");
+  };
+  shared.api = () => api as unknown as T3Api;
+  await withAgent(
+    shared,
+    async (context) => {
+      await loadDevinThread(context, shared);
+      await assert.rejects(context.request("_cognition.ai/revert/execute", { sessionId: "t-rev", userMessageId: "msg-2" }), /Untick "Apply these reverts"/);
+    },
+    { devin: true },
+  );
+});
+
+test("Devin's revert names steps by node id per action, survives a dropped check, and holds prompts meanwhile", async () => {
+  const fake = new FakeT3();
+  revertableThread(fake);
+  let checks = 0;
+  // T3 applies the rewind only after the dropped check below.
+  const apply = fake.onRollback;
+  fake.onRollback = () => {};
+  const api = fake.api() as unknown as Record<string, unknown>;
+  const read = api.threadProjection as (threadId: string, fields: ReadonlyArray<string>) => Promise<unknown>;
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  api.threadProjection = async (threadId: string, fields: ReadonlyArray<string>) => {
+    // The rewind's own checks: the first is held, the second fails like a dropped socket.
+    if (fields.length === 1 && fake.rollbacks.length > 0) {
+      checks += 1;
+      if (checks === 1) await gate;
+      if (checks === 2) {
+        apply({ checkpointId: "cp-1", commandId: "rollback-1" });
+        throw new Error("socket closed");
+      }
+    }
+    return read(threadId, fields);
+  };
+  fake.api = () => api as unknown as T3Api;
+  await withAgent(
+    fake,
+    async (context) => {
+      await loadDevinThread(context, fake);
+      const forked = (await context.request("_cognition.ai/revert/forkFromStep", { sessionId: "t-rev", targetNodeId: 2 })) as { forkedSessionId: string };
+      assert.equal(fake.forks[0]?.runId, "run-1", "fork node 2 is msg-2's run");
+      assert.ok(forked.forkedSessionId);
+      // revertTargetNodeId of msg-2 is 1 (its turn count); fork node ids are run ordinals.
+      const rewinding = context.request("_cognition.ai/revert/execute", { sessionId: "t-rev", targetNodeId: 1 });
+      await waitFor(() => checks === 1);
+      await assert.rejects(prompt(context, "t-rev", "too soon"), /being rewound/);
+      release();
+      await rewinding;
+      assert.equal(fake.rollbacks[0]?.checkpointId, "cp-1", "node 1 is msg-2's revert target, not msg-1's run");
+      assert.ok(checks >= 3, "the failed check was retried");
+    },
+    { devin: true },
+  );
+});
+
+test("a message whose continuation still runs isn't offered for revert", async () => {
+  const { revertSteps } = await import("../src/t3/revert.js");
+  const checkpoints = [
+    { id: "cp-0", scopeId: "root", runId: null, appRunOrdinal: null, ordinalWithinScope: 0, status: "ready", files: [] },
+    { id: "cp-1", scopeId: "root", runId: "run-1", appRunOrdinal: 1, ordinalWithinScope: 1, status: "ready", files: [] },
+  ];
+  const runs = [
+    { id: "run-1", ordinal: 1, userMessageId: "msg-1", status: "completed" },
+    { id: "run-2", ordinal: 2, userMessageId: "msg-1", status: "running" },
+  ];
+  assert.deepEqual(revertSteps({ runs, checkpoints, checkpointScopes: [] }), []);
+});
+
+test("a replayed image-only message still carries Devin's id and time", async () => {
+  const fake = new FakeT3();
+  revertableThread(fake);
+  fake.images.set("img-1", "aGk=");
+  fake.turnItems[0] = { ...fake.turnItems[0], text: "", attachments: [{ type: "image", id: "img-1", name: "a.png", mimeType: "image/png" }] };
+  await withAgent(
+    fake,
+    async (context, editor) => {
+      await loadDevinThread(context, fake);
+      const image = editor.updates.find((update) => update.sessionUpdate === "user_message_chunk" && update.content.type === "image");
+      assert.equal(image?._meta?.["cognition.ai/clientMessageId"], "msg-1");
+      assert.equal(image?._meta?.["cognition.ai/timestamp"], "2026-12-01T10:00:00.000Z");
+    },
+    { devin: true },
   );
 });

@@ -232,6 +232,32 @@ export class T3Client {
     });
   }
 
+  /** Record slices of a thread (runs, messages, checkpoints, …) next to its `thread` row. */
+  async threadProjection(threadId: string, fields: ReadonlyArray<string>): Promise<unknown> {
+    return this.rpc<unknown>("orchestration.getThreadProjection", { threadId, fields });
+  }
+
+  /** Rewinds a thread to a checkpoint; returns the command id T3 reports a failure under. */
+  async rollbackThread(threadId: string, scopeId: string, checkpointId: string, restoreFiles: boolean): Promise<string> {
+    const commandId = randomUUID();
+    await this.dispatch({ type: "checkpoint.rollback", restoreFiles, commandId, threadId, scopeId, checkpointId });
+    return commandId;
+  }
+
+  /** Copies a thread up to and including `runId` into a new thread `targetThreadId`. */
+  async forkThread(sourceThreadId: string, targetThreadId: string, runId: string, title: string | undefined): Promise<void> {
+    await this.dispatch({
+      type: "thread.fork",
+      commandId: randomUUID(),
+      createdBy: "user",
+      creationSource: "web",
+      sourceThreadId,
+      targetThreadId,
+      sourcePoint: { type: "run", runId },
+      ...(title === undefined ? {} : { title }),
+    });
+  }
+
   async interruptRun(threadId: string, runId: string, reason = "Cancelled from the editor"): Promise<void> {
     await this.dispatch({
       type: "run.interrupt",

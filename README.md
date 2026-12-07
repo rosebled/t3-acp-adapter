@@ -83,6 +83,13 @@ Then run **Devin: Reload ACP Connections** from the command palette, open the ag
 
 Devin doesn't support ACP subagents, so subagents show as plain cards with their prompt and result.
 
+In Devin, a message's toolbar also has **Revert** and **Fork**:
+
+- **Revert** rewinds the T3 thread to just before that message, the same as T3's own rewind, and puts the message back in the prompt box. If the turns after it changed files, Devin lists them; leave **Apply these reverts** ticked to restore them too. T3 restores files only when no other thread works in the same folder; otherwise untick it to rewind only the conversation.
+- **Fork** copies the thread up to that message into a new T3 thread and opens it.
+
+Reopened threads show each message's original time.
+
 ## Options
 
 Add these to `args` after the path to `main.js`:
