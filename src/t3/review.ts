@@ -35,10 +35,14 @@ export interface ReviewEntry {
   readonly ordinal?: number;
 }
 
+/** The adapter's config folder: `$XDG_CONFIG_HOME/t3-acp-adapter` or `~/.config/t3-acp-adapter`. */
+export function configFolder(base?: string): string {
+  const configHome = base ?? (process.env.XDG_CONFIG_HOME !== undefined && process.env.XDG_CONFIG_HOME.length > 0 ? process.env.XDG_CONFIG_HOME : path.join(os.homedir(), ".config"));
+  return path.join(configHome, "t3-acp-adapter");
+}
+
 export function reviewFolder(): string {
-  const configHome = process.env.XDG_CONFIG_HOME;
-  const base = configHome !== undefined && configHome.length > 0 ? configHome : path.join(os.homedir(), ".config");
-  return path.join(base, "t3-acp-adapter", "edit-review");
+  return path.join(configFolder(), "edit-review");
 }
 
 /** One item's entries share this prefix, so they can be withdrawn together. */

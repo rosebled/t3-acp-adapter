@@ -285,10 +285,17 @@ async function withAgent(
     forms?: boolean;
     devin?: boolean;
     devinSubagents?: boolean;
+    /** Devin's `clientCapabilities._meta`, when a test needs its own shape. */
+    devinMeta?: Record<string, unknown>;
+    clientVersion?: string;
+    devinHealth?: { configDir?: string; appDir?: string | null };
   } = {},
 ): Promise<void> {
-  const { subagents, forms, devin, devinSubagents, ...agentOptions } = options;
-  const agent = new T3AcpAgent({ ignoreReplayedChoicesMs: 0, rollbackPollMs: 5, ...agentOptions }, fake.api());
+  const { subagents, forms, devin, devinSubagents, devinMeta, clientVersion, devinHealth, ...agentOptions } = options;
+  const agent = new T3AcpAgent(
+    { ignoreReplayedChoicesMs: 0, rollbackPollMs: 5, ...(devinHealth === undefined ? {} : { devinHealth }), ...agentOptions },
+    fake.api(),
+  );
   const editor: Editor = {
     updates: [],
     menus: [],
@@ -331,12 +338,15 @@ async function withAgent(
     await app.connectWith(agent.app(), async (context) => {
       await context.request(acp.methods.agent.initialize, {
         protocolVersion: 1,
+        clientInfo: { name: "test-editor", version: clientVersion ?? "3.16.16" },
         clientCapabilities: {
           ...(subagents === true ? { subagents: {} } : {}),
           ...(forms === true ? { elicitation: { form: {} } } : {}),
-          ...(devin === true || devinSubagents === true
-            ? { _meta: { ...(devin === true ? { "cognition.ai/revert": true } : {}), ...(devinSubagents === true ? { "cognition.ai/subagentSupport": true } : {}) } }
-            : {}),
+          ...(devinMeta !== undefined
+            ? { _meta: devinMeta }
+            : devin === true || devinSubagents === true
+              ? { _meta: { ...(devin === true ? { "cognition.ai/revert": true } : {}), ...(devinSubagents === true ? { "cognition.ai/subagentSupport": true } : {}) } }
+              : {}),
         },
       });
       await body(context, editor, agent);
@@ -4004,4 +4014,85 @@ test("/undo-edits waits for T3 to finish its run", async () => {
     assert.match(agentText(editor), /still working/);
     assert.equal(readFileSync(notes, "utf8"), "alpha\nbeta\ngamma\n");
   });
+});
+
+test("Devin missing its revert flag hears once, in the chat, before the prompt's other updates", async () => {
+  const fake = new FakeT3();
+  const configDir = mkdtempSync(path.join(os.tmpdir(), "t3-acp-devin-health-"));
+  await withAgent(
+    fake,
+    async (context, editor) => {
+      const sessionId = await newSession(context, fake);
+      const completeRun = (runId: string) => {
+        fake.onDispatch = (messageId) => fake.emit({ type: "run.created", payload: { id: runId, userMessageId: messageId, status: "completed" } });
+      };
+      // A prompt that is turned down doesn't use the notice up.
+      await assert.rejects(prompt(context, sessionId, "   "));
+      assert.equal(updatesFor(editor, sessionId).filter((update) => JSON.stringify(update).includes("T3 adapter:")).length, 0);
+
+      completeRun("run-notice-1");
+      await prompt(context, sessionId, "hello");
+
+      const updates = updatesFor(editor, sessionId);
+      assert.equal(updates[0]?.sessionUpdate, "agent_message_chunk", "the notice goes first");
+      const text = (updates[0] as { content: { text: string } }).content.text;
+      assert.match(text, /^⚠️ T3 adapter: Revert and Fork from a message is off because Devin stopped sending `cognition\.ai\/revert`\./);
+      assert.match(text, /\n\n$/, "a blank line keeps the reply from running into it");
+
+      // Once only: the next prompt carries no notice.
+      completeRun("run-notice-2");
+      await prompt(context, sessionId, "again");
+      const noticeChunks = updatesFor(editor, sessionId).filter((update) => JSON.stringify(update).includes("T3 adapter:"));
+      assert.equal(noticeChunks.length, 1);
+    },
+    { devinMeta: { "cognition.ai/subagentSupport": true }, devinHealth: { configDir, appDir: null } },
+  );
+});
+
+test("a non-Devin client gets no Devin health notice and no health files", async () => {
+  const fake = new FakeT3();
+  const configDir = mkdtempSync(path.join(os.tmpdir(), "t3-acp-devin-health-"));
+  await withAgent(
+    fake,
+    async (context, editor) => {
+      const sessionId = await newSession(context, fake);
+      fake.onDispatch = (messageId) => fake.emit({ type: "run.created", payload: { id: "run-plain", userMessageId: messageId, status: "completed" } });
+      await prompt(context, sessionId, "hello");
+      assert.equal(updatesFor(editor, sessionId).some((update) => JSON.stringify(update).includes("T3 adapter:")), false);
+      assert.equal(existsSync(path.join(configDir, "t3-acp-adapter")), false, "the health check never ran");
+    },
+    { devinHealth: { configDir, appDir: null } },
+  );
+});
+
+test("a Devin request in a shape the adapter can't read fails as before and warns once", async () => {
+  const fake = new FakeT3();
+  const configDir = mkdtempSync(path.join(os.tmpdir(), "t3-acp-devin-health-"));
+  await withAgent(
+    fake,
+    async (context, editor) => {
+      const sessionId = await newSession(context, fake);
+      const request = (method: string, params: unknown) =>
+        (context.request as unknown as (method: string, params: unknown) => Promise<unknown>)(method, params);
+      await assert.rejects(request("_cognition.ai/revert/execute", {}), (error: { code?: number }) => error.code === -32602);
+
+      fake.onDispatch = (messageId) => fake.emit({ type: "run.created", payload: { id: "run-bad-1", userMessageId: messageId, status: "completed" } });
+      await prompt(context, sessionId, "hello");
+      const first = updatesFor(editor, sessionId)[0] as { content?: { text?: string } };
+      assert.match(first.content?.text ?? "", /^⚠️ T3 adapter: Devin sent a Revert request the adapter couldn't read; Devin may have changed it\./);
+
+      // Devin's Rename goes through the same check; the standard session/set_title does not.
+      await assert.rejects(request("_cognition.ai/session/rename", { sessionId }), (error: { code?: number }) => error.code === -32602);
+      fake.onDispatch = (messageId) => fake.emit({ type: "run.created", payload: { id: "run-bad-2", userMessageId: messageId, status: "completed" } });
+      await prompt(context, sessionId, "again");
+      const texts = updatesFor(editor, sessionId)
+        .filter((update) => update.sessionUpdate === "agent_message_chunk")
+        .map((update) => (update as { content: { text: string } }).content.text);
+      assert.equal(texts.filter((text) => text.includes("sent a Rename request")).length, 1);
+    },
+    {
+      devinMeta: { "cognition.ai/revert": true, "cognition.ai/subagentSupport": true },
+      devinHealth: { configDir, appDir: null },
+    },
+  );
 });

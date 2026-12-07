@@ -90,6 +90,8 @@ In Devin, a message's toolbar also has **Revert** and **Fork**:
 
 Reopened threads show each message's original time.
 
+These Devin features rely on private, undocumented parts of Devin's own files. If a Devin update renames or removes one of them, the matching feature would otherwise just stop working silently: instead, the adapter tells you once. When the companion extension below is installed the warning is a pop-up; without it, it is a short notice at the start of your next message in the chat. The adapter remembers what it has reported, so each change is mentioned only once.
+
 ### Keep / Reject on T3's edits in Devin
 
 Devin's own edit review only covers its built-in agent. For T3's edits, install the companion extension in [`extension/`](extension/):

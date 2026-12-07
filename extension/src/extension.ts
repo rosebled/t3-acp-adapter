@@ -9,6 +9,7 @@ import * as vscode from "vscode";
 
 import { recordRejected } from "../../src/t3/rejected.js";
 import { reviewFolder, type ReviewEntry } from "../../src/t3/review.js";
+import { NOTICE_FORMAT, noticesFolder } from "../../src/devin-health.js";
 import {
   changedLines,
   entryState,
@@ -428,9 +429,154 @@ class ReviewLensProvider implements vscode.CodeLensProvider {
   }
 }
 
+/**
+ * Shows the adapter's Devin health notices as pop-ups: one JSON file per notice in the notices
+ * folder, shown and then deleted. The folder's existence is what tells the adapter to use pop-ups
+ * rather than the chat, so it is created here on activation.
+ */
+class HealthNotices implements vscode.Disposable {
+  private readonly folder = noticesFolder();
+  private readonly seen = new Set<string>();
+  private watcher: vscode.FileSystemWatcher | undefined;
+  private fsWatcher: FSWatcher | undefined;
+  private timer: ReturnType<typeof setTimeout> | undefined;
+  private queue: Promise<void> = Promise.resolve();
+  private disposed = false;
+
+  constructor(private readonly log: vscode.OutputChannel) {}
+
+  start(): void {
+    this.enqueue(async () => {
+      try {
+        await fs.mkdir(this.folder, { recursive: true });
+      } catch (error) {
+        this.log.appendLine(`[${new Date().toISOString()}] can't create ${this.folder}: ${messageOf(error)}`);
+        return;
+      }
+      if (this.disposed) return;
+      this.watch();
+      await this.showNew();
+    });
+  }
+
+  private watch(): void {
+    try {
+      this.watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(vscode.Uri.file(this.folder), "*.json"));
+      this.watcher.onDidCreate(() => this.schedule());
+      this.watcher.onDidChange(() => this.schedule());
+    } catch (error) {
+      this.log.appendLine(`[${new Date().toISOString()}] can't watch ${this.folder}: ${messageOf(error)}`);
+    }
+    // As for edit review, the editor's watcher can miss a folder outside the workspace.
+    try {
+      this.fsWatcher = watchDirectory(this.folder, { persistent: false }, () => this.schedule());
+      this.fsWatcher.on("error", (error) => this.log.appendLine(`[${new Date().toISOString()}] notices watch failed: ${messageOf(error)}`));
+    } catch (error) {
+      this.log.appendLine(`[${new Date().toISOString()}] notices watch failed: ${messageOf(error)}`);
+    }
+  }
+
+  private schedule(): void {
+    if (this.disposed) return;
+    if (this.timer !== undefined) clearTimeout(this.timer);
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      this.enqueue(() => this.showNew());
+    }, 150);
+  }
+
+  private enqueue(task: () => Promise<void>): void {
+    this.queue = this.queue
+      .then(() => (this.disposed ? undefined : task()))
+      .catch((error: unknown) => this.log.appendLine(`[${new Date().toISOString()}] notice update failed: ${messageOf(error)}`));
+  }
+
+  /** Shows every notice not shown yet, then deletes its file. */
+  private async showNew(): Promise<void> {
+    let names: string[];
+    try {
+      names = await fs.readdir(this.folder);
+    } catch (error) {
+      this.log.appendLine(`[${new Date().toISOString()}] can't read ${this.folder}: ${messageOf(error)}`);
+      return;
+    }
+    for (const name of names) {
+      if (name.endsWith(".claimed")) {
+        // Left by a window that closed between claiming a notice and deleting it.
+        const claimed = path.join(this.folder, name);
+        const stat = await fs.stat(claimed).catch(() => undefined);
+        if (stat !== undefined && Date.now() - stat.mtimeMs > 60_000) await fs.rm(claimed, { force: true }).catch(() => undefined);
+        continue;
+      }
+      if (!name.endsWith(".json")) continue;
+      const file = path.join(this.folder, name);
+      if (this.seen.has(file)) continue;
+      let stat;
+      let raw: string;
+      try {
+        stat = await fs.stat(file);
+        raw = await fs.readFile(file, "utf8");
+      } catch {
+        continue; // withdrawn while reading
+      }
+      let entry: unknown;
+      try {
+        entry = JSON.parse(raw);
+      } catch {
+        // A writer may still be finishing; only an old unreadable file is deleted.
+        if (Date.now() - stat.mtimeMs > 60_000) {
+          this.seen.add(file);
+          await fs.rm(file, { force: true }).catch((error: unknown) => {
+            this.log.appendLine(`[${new Date().toISOString()}] can't delete ${name}: ${messageOf(error)}`);
+          });
+        }
+        continue;
+      }
+      if (!isObject(entry) || entry.format !== NOTICE_FORMAT || typeof entry.message !== "string" || entry.message === "") {
+        // A newer adapter's shape: leave it for an extension that knows it.
+        this.seen.add(file);
+        continue;
+      }
+      if (entry.level !== "warning" && entry.level !== "info") {
+        this.seen.add(file);
+        continue;
+      }
+      // Every open Devin window watches this folder: the one that renames the file first shows it.
+      const claimed = `${file}.${process.pid}.claimed`;
+      try {
+        await fs.rename(file, claimed);
+      } catch {
+        continue; // another window took it
+      }
+      if (entry.level === "warning") void vscode.window.showWarningMessage(entry.message);
+      else void vscode.window.showInformationMessage(entry.message);
+      try {
+        await fs.rm(claimed, { force: true });
+      } catch (error) {
+        this.log.appendLine(`[${new Date().toISOString()}] can't delete ${name}: ${messageOf(error)}`);
+      }
+    }
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    if (this.timer !== undefined) clearTimeout(this.timer);
+    this.watcher?.dispose();
+    this.fsWatcher?.close();
+  }
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
 export function activate(context: vscode.ExtensionContext): void {
   const log = vscode.window.createOutputChannel("T3 Edit Review");
   context.subscriptions.push(log);
+
+  const notices = new HealthNotices(log);
+  context.subscriptions.push(notices);
+  notices.start();
 
   const model = new ReviewModel(log);
   context.subscriptions.push(model);

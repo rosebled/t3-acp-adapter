@@ -6,6 +6,23 @@ import * as acp from "@agentclientprotocol/sdk";
 import type * as acpUnstable from "@agentclientprotocol/sdk/unstable";
 
 import { debug, describeError, info, warn } from "./log.js";
+import {
+  DEVIN_MESSAGE_ID,
+  DEVIN_RENAME,
+  DEVIN_REVERT,
+  DEVIN_REVERT_BY_USER_MESSAGE_ID,
+  DEVIN_REVERT_FLAG,
+  DEVIN_REVERT_HISTORY_REWOUND,
+  DEVIN_SESSION_RENAME,
+  DEVIN_SUBAGENT_CANCEL,
+  DEVIN_SUBAGENT_COMPLETED,
+  DEVIN_SUBAGENT_CONTEXT,
+  DEVIN_SUBAGENT_CONTROL,
+  DEVIN_SUBAGENT_STARTED,
+  DEVIN_SUBAGENT_SUPPORT_FLAG,
+  DEVIN_TIMESTAMP,
+  DevinHealth,
+} from "./devin-health.js";
 import { ServerAuth } from "./t3/auth.js";
 import {
   T3Client,
@@ -144,33 +161,6 @@ function parseSetTitle(params: unknown): acpUnstable.SetSessionTitleRequest {
   return { sessionId: params.sessionId, title: params.title };
 }
 
-/**
- * Devin Desktop's private ACP extension for "Revert to message" and "Fork from message"
- * (read from its bundled client, undocumented). Used only when Devin's initialize opts in.
- */
-const DEVIN_REVERT = {
-  listSteps: "_cognition.ai/revert/listSteps",
-  preview: "_cognition.ai/revert/preview",
-  execute: "_cognition.ai/revert/execute",
-  forkFromStep: "_cognition.ai/revert/forkFromStep",
-  stepsUpdated: "_cognition.ai/revert/stepsUpdated",
-  historyRewound: "_cognition.ai/revert/historyRewound",
-} as const;
-/** The id Devin gives each prompt; its revert requests name the message by it. */
-const DEVIN_MESSAGE_ID = "cognition.ai/clientMessageId";
-/** When an update happened; Devin shows it on the entry, which matters for replayed history. */
-const DEVIN_TIMESTAMP = "cognition.ai/timestamp";
-/**
- * Devin Desktop's inline subagents (read from its bundled client, undocumented): a tool call carrying
- * `subagent_started` opens a block, updates tagged with `subagent_context` go inside it, and
- * `subagent_completed` ends it. Its Stop button sends `SUBAGENT_CANCEL`.
- */
-const DEVIN_SUBAGENT_STARTED = "cognition.ai/subagent_started";
-const DEVIN_SUBAGENT_COMPLETED = "cognition.ai/subagent_completed";
-const DEVIN_SUBAGENT_CONTEXT = "cognition.ai/subagent_context";
-const DEVIN_SUBAGENT_CANCEL = "_cognition.ai/subagent/cancel";
-/** Devin's own rename request (same params as session/set_title), sent once the agent advertises `cognition.ai/sessionRename`. */
-const DEVIN_RENAME = "_cognition.ai/session/rename";
 /** Updates that describe a whole session; inside a Devin subagent block they'd land on the parent's session. */
 const SESSION_LEVEL_UPDATES = new Set<string>([
   "available_commands_update",
@@ -617,6 +607,8 @@ export interface AgentOptions {
   readonly titleSettleMs?: number;
   /** How often a rewind or fork checks whether T3 has applied it. */
   readonly rollbackPollMs?: number;
+  /** Overrides for the Devin health check; tests point them at temp folders. */
+  readonly devinHealth?: { readonly configDir?: string; readonly appDir?: string | null };
 }
 
 const DEFAULT_IGNORE_REPLAYED_CHOICES_MS = 1_500;
@@ -767,6 +759,8 @@ export class T3AcpAgent {
   private readonly catalogs = new Map<string, { at: number; fetch: Promise<T3ProviderCatalog | undefined> }>();
   private listShell: { shell: T3Shell; at: number } | undefined;
   private readonly fetchQueue: Array<() => void> = [];
+  /** Notices when a Devin update changes the private extensions the adapter relies on. */
+  private readonly devinHealth: DevinHealth;
 
   constructor(private readonly options: AgentOptions = {}, client?: T3Api) {
     this.client =
@@ -777,6 +771,10 @@ export class T3AcpAgent {
     this.reconnectGraceMs = options.reconnectGraceMs ?? DEFAULT_RECONNECT_GRACE_MS;
     this.ignoreReplayedChoicesMs = options.ignoreReplayedChoicesMs ?? DEFAULT_IGNORE_REPLAYED_CHOICES_MS;
     this.titleSettleMs = options.titleSettleMs ?? DEFAULT_TITLE_SETTLE_MS;
+    this.devinHealth = new DevinHealth({
+      ...(options.devinHealth?.configDir === undefined ? {} : { configDir: options.devinHealth.configDir }),
+      ...(options.devinHealth?.appDir === undefined ? {} : { appDir: options.devinHealth.appDir }),
+    });
   }
 
   app(): acp.AgentApp {
@@ -792,28 +790,59 @@ export class T3AcpAgent {
     app.onRequest(SET_TITLE_METHOD, { parse: parseSetTitle }, (context) => this.setTitle(context.params));
     app.onRequest(acp.methods.agent.session.setConfigOption, (context) => this.setConfigOption(context.params));
     app.onNotification(acp.methods.agent.session.cancel, (context) => this.cancel(context.params));
-    app.onRequest(DEVIN_REVERT.listSteps, { parse: parseRevertTarget }, (context) => this.listRevertSteps(context.params));
-    app.onRequest(DEVIN_REVERT.preview, { parse: parseRevertTarget }, (context) => this.previewRevert(context.params));
-    app.onRequest(DEVIN_REVERT.execute, { parse: parseRevertTarget }, (context) => this.executeRevert(context.params));
-    app.onRequest(DEVIN_REVERT.forkFromStep, { parse: parseRevertTarget }, (context) => this.forkFromStep(context.params));
-    app.onRequest(DEVIN_SUBAGENT_CANCEL, { parse: parseSubagentCancel }, (context) => this.cancelInlineSubagent(context.params));
-    app.onRequest(DEVIN_RENAME, { parse: parseSetTitle }, (context) => this.setTitle(context.params));
+    app.onRequest(DEVIN_REVERT.listSteps, { parse: this.devinParser("Revert", DEVIN_REVERT.listSteps, parseRevertTarget) }, (context) => this.listRevertSteps(context.params));
+    app.onRequest(DEVIN_REVERT.preview, { parse: this.devinParser("Revert", DEVIN_REVERT.preview, parseRevertTarget) }, (context) => this.previewRevert(context.params));
+    app.onRequest(DEVIN_REVERT.execute, { parse: this.devinParser("Revert", DEVIN_REVERT.execute, parseRevertTarget) }, (context) => this.executeRevert(context.params));
+    app.onRequest(DEVIN_REVERT.forkFromStep, { parse: this.devinParser("Revert", DEVIN_REVERT.forkFromStep, parseRevertTarget) }, (context) => this.forkFromStep(context.params));
+    app.onRequest(DEVIN_SUBAGENT_CANCEL, { parse: this.devinParser("Stop subagent", DEVIN_SUBAGENT_CANCEL, parseSubagentCancel) }, (context) => this.cancelInlineSubagent(context.params));
+    // Only Devin's own rename goes through the health check; session/set_title must keep its plain parse.
+    app.onRequest(DEVIN_RENAME, { parse: this.devinParser("Rename", DEVIN_RENAME, parseSetTitle) }, (context) => this.setTitle(context.params));
     return app;
+  }
+
+  /**
+   * A Devin-only request's parser that notes when Devin changed a request's shape: the usual error
+   * is still thrown, and the user hears about it once.
+   */
+  private devinParser<T>(kind: "Revert" | "Stop subagent" | "Rename", method: string, parse: (params: unknown) => T): (params: unknown) => T {
+    return (params: unknown) => {
+      try {
+        return parse(params);
+      } catch (error) {
+        try {
+          this.devinHealth.reportUnreadable(kind, method);
+        } catch {
+          // The health check is never allowed to change how a request fails.
+        }
+        throw error;
+      }
+    };
   }
 
   private initialize(params: acp.InitializeRequest): acp.InitializeResponse {
     this.acceptsSubagents = params.clientCapabilities?.subagents != null;
     this.acceptsForms = params.clientCapabilities?.elicitation?.form != null;
     const clientMeta = params.clientCapabilities?._meta;
-    this.devinRevert = isObject(clientMeta) && clientMeta["cognition.ai/revert"] === true;
+    this.devinRevert = isObject(clientMeta) && clientMeta[DEVIN_REVERT_FLAG] === true;
     this.devinClient = isObject(clientMeta) && Object.keys(clientMeta).some((key) => key.startsWith("cognition.ai/"));
-    this.devinSubagents = isObject(clientMeta) && clientMeta["cognition.ai/subagentSupport"] === true;
+    this.devinSubagents = isObject(clientMeta) && clientMeta[DEVIN_SUBAGENT_SUPPORT_FLAG] === true;
+    if (this.devinClient) {
+      // Runs after this response: the bundle check reads a 6 MB file and never delays initialize.
+      void this.devinHealth
+        .begin({
+          ...(typeof params.clientInfo?.version === "string" ? { clientVersion: params.clientInfo.version } : {}),
+          ...(clientMeta === undefined ? {} : { clientMeta }),
+        })
+        .catch((error: unknown) => debug(`the Devin health check failed: ${describeError(error)}`));
+    }
     const devinCapabilities: Record<string, unknown> = {
-      ...(this.devinRevert ? { "cognition.ai/revert": true, "cognition.ai/revertByUserMessageId": true, "cognition.ai/revertHistoryRewound": true } : {}),
+      ...(this.devinRevert
+        ? { [DEVIN_REVERT_FLAG]: true, [DEVIN_REVERT_BY_USER_MESSAGE_ID]: true, [DEVIN_REVERT_HISTORY_REWOUND]: true }
+        : {}),
       // Shows the Stop button on subagent blocks.
-      ...(this.devinSubagents ? { "cognition.ai/subagentControl": true } : {}),
+      ...(this.devinSubagents ? { [DEVIN_SUBAGENT_CONTROL]: true } : {}),
       // Shows Rename in Devin's session menu.
-      ...(this.devinClient ? { "cognition.ai/sessionRename": true } : {}),
+      ...(this.devinClient ? { [DEVIN_SESSION_RENAME]: true } : {}),
     };
     return {
       protocolVersion: 1,
@@ -1581,6 +1610,29 @@ export class T3AcpAgent {
     });
   }
 
+  /**
+   * Devin health notices with no pop-up to go to: they go into the chat as one update, before
+   * anything else for this prompt, then count as shown.
+   */
+  private async sendDevinNotices(session: SessionState): Promise<void> {
+    if (!this.devinClient || session.muted || session.closed) return;
+    // Taken at once, so a prompt in another session meanwhile doesn't send them too.
+    const notices = this.devinHealth.take();
+    if (notices.length === 0) return;
+    this.notifyUpdate(session, {
+      sessionUpdate: "agent_message_chunk",
+      // The blank line keeps the reply that follows from running into the notice.
+      content: { type: "text", text: `${notices.map((notice) => `⚠️ ${notice.message}`).join("\n\n")}\n\n` },
+    });
+    await session.notifications;
+    if (session.closed) {
+      // The update may never have gone out; another session can show them.
+      this.devinHealth.putBack(notices);
+      return;
+    }
+    await this.devinHealth.markSent(notices);
+  }
+
   private async prompt(params: acp.PromptRequest): Promise<acp.PromptResponse> {
     const session = this.sessions.get(params.sessionId);
     if (session === undefined) {
@@ -1622,6 +1674,8 @@ export class T3AcpAgent {
     let rejected: ClaimedRejected | undefined;
     let dispatchedQueued: boolean | undefined;
     try {
+      // Only once the prompt is accepted and any reopened history has been replayed.
+      await this.sendDevinNotices(session);
       const threadId = await Promise.race([this.ensureThread(session), active.outcomePromise.then(() => undefined)]);
       if (threadId !== undefined) await Promise.race([this.waitForSnapshot(session, 10_000), active.outcomePromise]);
       // Edits the user took back outside T3 since the last message go along with this one.
