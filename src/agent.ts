@@ -160,6 +160,32 @@ const DEVIN_REVERT = {
 const DEVIN_MESSAGE_ID = "cognition.ai/clientMessageId";
 /** When an update happened; Devin shows it on the entry, which matters for replayed history. */
 const DEVIN_TIMESTAMP = "cognition.ai/timestamp";
+/**
+ * Devin Desktop's inline subagents (read from its bundled client, undocumented): a tool call carrying
+ * `subagent_started` opens a block, updates tagged with `subagent_context` go inside it, and
+ * `subagent_completed` ends it. Its Stop button sends `SUBAGENT_CANCEL`.
+ */
+const DEVIN_SUBAGENT_STARTED = "cognition.ai/subagent_started";
+const DEVIN_SUBAGENT_COMPLETED = "cognition.ai/subagent_completed";
+const DEVIN_SUBAGENT_CONTEXT = "cognition.ai/subagent_context";
+const DEVIN_SUBAGENT_CANCEL = "_cognition.ai/subagent/cancel";
+/** Updates that describe a whole session; inside a Devin subagent block they'd land on the parent's session. */
+const SESSION_LEVEL_UPDATES = new Set<string>([
+  "available_commands_update",
+  "config_option_update",
+  "session_info_update",
+  "plan",
+  "user_message_chunk",
+  "session_message",
+  "subagent_update",
+]);
+
+function parseSubagentCancel(params: unknown): { sessionId: string; agentId: string } {
+  if (!isObject(params) || typeof params.sessionId !== "string" || typeof params.agentId !== "string") {
+    throw new acp.RequestError(-32602, "A subagent cancel request needs a sessionId and an agentId.");
+  }
+  return { sessionId: params.sessionId, agentId: params.agentId };
+}
 
 /** Waits without keeping the process alive. */
 function pause(ms: number): Promise<void> {
@@ -332,6 +358,15 @@ function createTurnView(messageId: string, mirrored = false): TurnView {
 interface SubagentLink {
   readonly parent: SessionState;
   readonly subagentId: string;
+  /**
+   * Shown as a Devin subagent block on its parent's session (its id is the child thread's) instead
+   * of as an ACP subagent session of its own.
+   */
+  readonly inline: boolean;
+  /** How deep it is nested: 0 under a top-level session. */
+  readonly depth: number;
+  /** What the Devin block last showed. */
+  inlineShown: "running" | "done" | undefined;
   /** The parent run that started the task; `subagent.stop` names it. */
   runId: string | undefined;
   readonly origin: string | undefined;
@@ -717,6 +752,8 @@ export class T3AcpAgent {
   private closed = false;
   /** Whether the editor shows ACP subagents; otherwise T3 subagents are plain tool cards. */
   private acceptsSubagents = false;
+  /** Devin Desktop's inline subagent blocks: T3 subagents show inside the parent's chat. */
+  private devinSubagents = false;
   /** The editor shows ACP forms (elicitation), so T3's questions can be answered there. */
   private acceptsForms = false;
   /** Devin Desktop's revert extension: "Revert to message" and "Fork from message" map to T3's rewind and fork. */
@@ -757,6 +794,7 @@ export class T3AcpAgent {
     app.onRequest(DEVIN_REVERT.preview, { parse: parseRevertTarget }, (context) => this.previewRevert(context.params));
     app.onRequest(DEVIN_REVERT.execute, { parse: parseRevertTarget }, (context) => this.executeRevert(context.params));
     app.onRequest(DEVIN_REVERT.forkFromStep, { parse: parseRevertTarget }, (context) => this.forkFromStep(context.params));
+    app.onRequest(DEVIN_SUBAGENT_CANCEL, { parse: parseSubagentCancel }, (context) => this.cancelInlineSubagent(context.params));
     return app;
   }
 
@@ -766,15 +804,19 @@ export class T3AcpAgent {
     const clientMeta = params.clientCapabilities?._meta;
     this.devinRevert = isObject(clientMeta) && clientMeta["cognition.ai/revert"] === true;
     this.devinClient = isObject(clientMeta) && Object.keys(clientMeta).some((key) => key.startsWith("cognition.ai/"));
+    this.devinSubagents = isObject(clientMeta) && clientMeta["cognition.ai/subagentSupport"] === true;
+    const devinCapabilities: Record<string, unknown> = {
+      ...(this.devinRevert ? { "cognition.ai/revert": true, "cognition.ai/revertByUserMessageId": true, "cognition.ai/revertHistoryRewound": true } : {}),
+      // Shows the Stop button on subagent blocks.
+      ...(this.devinSubagents ? { "cognition.ai/subagentControl": true } : {}),
+    };
     return {
       protocolVersion: 1,
       agentCapabilities: {
         loadSession: true,
         promptCapabilities: { image: true, audio: false, embeddedContext: true },
         sessionCapabilities: { list: {}, resume: {}, close: {}, title: {} } as acp.SessionCapabilities,
-        ...(this.devinRevert
-          ? { _meta: { "cognition.ai/revert": true, "cognition.ai/revertByUserMessageId": true, "cognition.ai/revertHistoryRewound": true } }
-          : {}),
+        ...(Object.keys(devinCapabilities).length > 0 ? { _meta: devinCapabilities } : {}),
       },
       agentInfo: { name: "t3-acp-adapter", version: "0.1.0" },
     };
@@ -1790,7 +1832,8 @@ export class T3AcpAgent {
         this.trackRun(session, value.event);
         this.trackThreadSettings(session, value.event);
         const active = session.active;
-        if (active !== undefined && active.outcome === undefined && !this.belongsToMirror(session, active, value.event)) {
+        const late = this.isLateChildItem(session, value.event) && eventRunId(value.event) !== active?.runId;
+        if (active !== undefined && active.outcome === undefined && !late && !this.belongsToMirror(session, active, value.event)) {
           this.handleEvent(session, active, value.event);
         } else {
           this.mirrorEvent(session, value.event);
@@ -2043,13 +2086,24 @@ export class T3AcpAgent {
     return runId !== undefined && runId !== active.runId && (session.mirrors.has(runId) || active.waitedRunIds.has(runId));
   }
 
+  /**
+   * A subagent of one of the editor's own runs changing after that run ended (a delegated task
+   * that outlives the turn): its card or block still follows it.
+   */
+  private isLateChildItem(session: SessionState, event: Record<string, unknown>): boolean {
+    if (event.type !== "turn-item.updated" || !isObject(event.payload) || event.payload.type !== "subagent") return false;
+    const runId = eventRunId(event);
+    const childThreadId = event.payload.childThreadId;
+    return runId !== undefined && session.ownRunIds.has(runId) && typeof childThreadId === "string" && session.children.has(childThreadId);
+  }
+
   /** Runs T3 starts while the editor is idle: another device, or a background task finishing. */
   private mirrorEvent(session: SessionState, event: Record<string, unknown>): void {
     const type = typeof event.type === "string" ? event.type : "";
     if (type !== "turn-item.updated" && type !== "plan.updated") return;
     const payload = event.payload;
     const runId = eventRunId(event);
-    if (runId === undefined || session.ownRunIds.has(runId)) return;
+    if (runId === undefined || (session.ownRunIds.has(runId) && !this.isLateChildItem(session, event))) return;
     let mirror = session.mirrors.get(runId);
     if (mirror === undefined) {
       mirror = createTurnView(`mirror:${runId}`, true);
@@ -2098,6 +2152,8 @@ export class T3AcpAgent {
   /** Shows a message's images after its text, fetched from T3; one T3 can't serve becomes a note. */
   private mirrorUserImages(session: SessionState, item: T3TurnItem): void {
     if (typeof item.id !== "string" || session.imagesSent.has(item.id) || session.closed) return;
+    // A Devin subagent block shows no user messages.
+    if (session.subagent?.inline === true) return;
     const images = (Array.isArray(item.attachments) ? item.attachments : []).flatMap((attachment: unknown) => {
       if (!isObject(attachment) || attachment.type !== "image" || typeof attachment.id !== "string") return [];
       const name = typeof attachment.name === "string" && attachment.name.trim() !== "" ? attachment.name : "image";
@@ -2503,9 +2559,14 @@ export class T3AcpAgent {
       .then(() => {
         // Answered elsewhere, or the prompt ended, while earlier updates were being sent.
         if (state?.resolved === true || view.outcome !== undefined || withdraw.signal.aborted || session.closed) return undefined;
+        const inline = this.inlineTarget(session);
         return session.client.request(
           acp.methods.client.session.requestPermission,
-          { sessionId: session.sessionId, toolCall, options },
+          {
+            sessionId: inline?.root.sessionId ?? session.sessionId,
+            toolCall: inline === undefined ? toolCall : { ...toolCall, _meta: { ...(toolCall._meta ?? {}), ...inline.meta } },
+            options,
+          },
           { cancellationSignal: withdraw.signal, stopWaitingOnCancel: true },
         );
       })
@@ -2576,7 +2637,7 @@ export class T3AcpAgent {
           acp.methods.client.elicitation.create,
           {
             mode: "form",
-            sessionId: session.sessionId,
+            sessionId: this.inlineTarget(session)?.root.sessionId ?? session.sessionId,
             ...(toolCallId === undefined ? {} : { toolCallId }),
             message: form.message,
             requestedSchema: form.requestedSchema,
@@ -2633,7 +2694,7 @@ export class T3AcpAgent {
   private handleSubagentItem(session: SessionState, view: TurnView, item: T3TurnItem): void {
     const childThreadId = typeof item.childThreadId === "string" && item.childThreadId.length > 0 ? item.childThreadId : undefined;
     const subagentId = typeof item.subagentId === "string" ? item.subagentId : undefined;
-    if (!this.acceptsSubagents || childThreadId === undefined || subagentId === undefined) {
+    if (!(this.acceptsSubagents || this.devinSubagents) || childThreadId === undefined || subagentId === undefined) {
       this.sendTool(session, view, item);
       return;
     }
@@ -2688,6 +2749,9 @@ export class T3AcpAgent {
     child.subagent = {
       parent,
       subagentId,
+      inline: this.devinSubagents,
+      depth: parent.subagent === undefined ? 0 : parent.subagent.depth + 1,
+      inlineShown: undefined,
       runId,
       origin: typeof item.origin === "string" ? item.origin : undefined,
       driver: typeof item.driver === "string" ? item.driver : undefined,
@@ -2708,6 +2772,10 @@ export class T3AcpAgent {
 
   /** Tells the editor about the child (first call) or what changed about it, on the parent's stream. */
   private announceChild(parent: SessionState, child: SessionState, link: SubagentLink, item: T3TurnItem): void {
+    if (link.inline) {
+      this.announceInlineChild(parent, child, link, item);
+      return;
+    }
     const first = link.sentState === undefined && link.sentTitle === undefined && link.sentCanCancel === undefined;
     const title = item.title ?? (firstLine(item.prompt ?? "") || undefined);
     const state = subagentState(link.status);
@@ -2745,11 +2813,73 @@ export class T3AcpAgent {
     void this.watch(child);
   }
 
+  /**
+   * Opens, reopens or ends the child's Devin subagent block on the parent's stream. The block's id
+   * is the child thread's, which is also what the child's own updates name as their block.
+   */
+  private announceInlineChild(parent: SessionState, child: SessionState, link: SubagentLink, item: T3TurnItem): void {
+    const first = link.inlineShown === undefined;
+    const shown = isActiveTaskStatus(link.status) || link.status === undefined ? "running" : "done";
+    if (shown === link.inlineShown) return;
+    link.inlineShown = shown;
+    const toolCallId = `subagent:${child.sessionId}`;
+    const title = item.title ?? (firstLine(item.prompt ?? "") || "Subagent");
+    // Opened first even when first seen finished (a reopened thread); sent again when a finished
+    // subagent runs again, which Devin takes as reopening the same block.
+    if (first || shown === "running") {
+      this.notifyUpdate(parent, {
+        sessionUpdate: first ? "tool_call" : "tool_call_update",
+        toolCallId,
+        title,
+        kind: "think",
+        status: "in_progress",
+        _meta: {
+          [DEVIN_SUBAGENT_STARTED]: {
+            agentId: child.sessionId,
+            title,
+            task: typeof item.prompt === "string" ? item.prompt : "",
+            depth: link.depth,
+            isBackground: false,
+          },
+        },
+      } as acp.SessionUpdate);
+    }
+    if (shown === "done") {
+      const success = link.status === "completed";
+      const summary = typeof item.result === "string" ? item.result : typeof item.progress === "string" && item.progress !== item.title ? item.progress : "";
+      this.notifyUpdate(parent, {
+        sessionUpdate: "tool_call_update",
+        toolCallId,
+        status: success ? "completed" : "failed",
+        _meta: { [DEVIN_SUBAGENT_COMPLETED]: { agentId: child.sessionId, success, summary, depth: link.depth } },
+      } as acp.SessionUpdate);
+    }
+    if (!first) return;
+    // Its own updates queue behind the block's opening (notifyUpdate keeps them on one queue).
+    child.notifications = parent.notifications;
+    void this.watch(child);
+  }
+
+  /** Devin's Stop button on a subagent block; the block is named by the child thread's id. */
+  private cancelInlineSubagent(params: { sessionId: string; agentId: string }): Record<string, never> {
+    const child = this.sessions.get(params.agentId);
+    const link = child?.subagent;
+    if (child === undefined || link === undefined || !link.inline || this.inlineTarget(child)?.root.sessionId !== params.sessionId) {
+      throw new acp.RequestError(-32602, "No such subagent in this session.");
+    }
+    if (!isActiveTaskStatus(link.status)) return {};
+    if (!this.canStopTask(link)) {
+      throw new acp.RequestError(-32603, "T3 can't stop this provider's subagents on their own; stop the whole turn instead.");
+    }
+    this.stopTask(child, link);
+    return {};
+  }
+
   private resendChildStates(parent: SessionState): void {
     if (parent.closed) return;
     for (const child of parent.children.values()) {
       const link = child.subagent;
-      if (link === undefined || child.closed || link.sentState === undefined) continue;
+      if (link === undefined || link.inline || child.closed || link.sentState === undefined) continue;
       this.notifyUpdate(parent, {
         sessionUpdate: "subagent_update",
         sessionId: child.sessionId,
@@ -2763,6 +2893,8 @@ export class T3AcpAgent {
   /** The child's first user message is the task's prompt: shown as the parent's message to it. */
   private mirrorTaskPrompt(child: SessionState, link: SubagentLink, messageId: string, text: string): void {
     link.promptMessageId = messageId;
+    // A Devin subagent block shows the task from its start already.
+    if (link.inline) return;
     if (text === link.promptText) return;
     link.promptText = text;
     this.notifyUpdate(child, {
@@ -2853,13 +2985,23 @@ export class T3AcpAgent {
     if (this.devinClient && session.replayTime !== undefined) {
       update = { ...update, _meta: { ...(update._meta ?? {}), [DEVIN_TIMESTAMP]: session.replayTime } } as acp.SessionUpdate;
     }
-    const notification: acp.SessionNotification = { sessionId: session.sessionId, update };
-    session.notifications = session.notifications
+    const inline = this.inlineTarget(session);
+    if (inline !== undefined) {
+      if (SESSION_LEVEL_UPDATES.has(update.sessionUpdate)) return;
+      update = { ...update, _meta: { ...(update._meta ?? {}), ...inline.meta } } as acp.SessionUpdate;
+    }
+    const notification: acp.SessionNotification = { sessionId: inline?.root.sessionId ?? session.sessionId, update };
+    // A Devin subagent block's updates share its top-level session's queue, so they stay in order
+    // with the block opening, reopening and ending there.
+    const queue = inline?.root ?? session;
+    const sent = queue.notifications
       // Updates queued before the session closed are dropped too.
       .then(() => (session.closed ? undefined : session.client.notify(acp.methods.client.session.update, notification)))
       .catch((error: unknown) => {
         warn(`could not send an ACP update: ${describeError(error)}`);
       });
+    queue.notifications = sent;
+    session.notifications = sent;
   }
 
   private finish(session: SessionState, active: TurnView, outcome: RunOutcome): void {
@@ -2885,6 +3027,18 @@ export class T3AcpAgent {
     }
     info(`run finished: ${outcome}`);
     active.resolveOutcome(outcome);
+  }
+
+  /**
+   * For a session shown as a Devin subagent block: the editor session its updates and prompts go to
+   * (the top-level one) and the tag that puts them inside its block.
+   */
+  private inlineTarget(session: SessionState): { root: SessionState; meta: Record<string, unknown> } | undefined {
+    const link = session.subagent;
+    if (link === undefined || !link.inline) return undefined;
+    let root = link.parent;
+    while (root.subagent?.inline === true) root = root.subagent.parent;
+    return { root, meta: { [DEVIN_SUBAGENT_CONTEXT]: { parentAgentId: session.sessionId } } };
   }
 
   /** The `_meta` Devin reads on a replayed user message: its id (for revert) and T3's time for it. */

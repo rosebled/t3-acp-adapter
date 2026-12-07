@@ -277,9 +277,17 @@ interface Editor {
 async function withAgent(
   fake: FakeT3,
   body: (context: acp.ClientContext, editor: Editor, agent: T3AcpAgent) => Promise<void>,
-  options: { reconnectGraceMs?: number; ignoreReplayedChoicesMs?: number; titleSettleMs?: number; subagents?: boolean; forms?: boolean; devin?: boolean } = {},
+  options: {
+    reconnectGraceMs?: number;
+    ignoreReplayedChoicesMs?: number;
+    titleSettleMs?: number;
+    subagents?: boolean;
+    forms?: boolean;
+    devin?: boolean;
+    devinSubagents?: boolean;
+  } = {},
 ): Promise<void> {
-  const { subagents, forms, devin, ...agentOptions } = options;
+  const { subagents, forms, devin, devinSubagents, ...agentOptions } = options;
   const agent = new T3AcpAgent({ ignoreReplayedChoicesMs: 0, rollbackPollMs: 5, ...agentOptions }, fake.api());
   const editor: Editor = {
     updates: [],
@@ -326,7 +334,9 @@ async function withAgent(
         clientCapabilities: {
           ...(subagents === true ? { subagents: {} } : {}),
           ...(forms === true ? { elicitation: { form: {} } } : {}),
-          ...(devin === true ? { _meta: { "cognition.ai/revert": true } } : {}),
+          ...(devin === true || devinSubagents === true
+            ? { _meta: { ...(devin === true ? { "cognition.ai/revert": true } : {}), ...(devinSubagents === true ? { "cognition.ai/subagentSupport": true } : {}) } }
+            : {}),
         },
       });
       await body(context, editor, agent);
@@ -2561,6 +2571,181 @@ test("closing a session ends its subagent sessions", async () => {
   );
 });
 
+function devinMetaOf(update: acp.SessionUpdate): Record<string, unknown> {
+  return ((update as { _meta?: Record<string, unknown> })._meta ?? {}) as Record<string, unknown>;
+}
+
+test("in Devin a T3 subagent is an inline block on the parent's session holding its thread's updates", async () => {
+  const fake = new FakeT3();
+  fake.otherThreads.set(CHILD, {
+    runs: [{ id: "child-run", status: "running" }],
+    turnItems: [
+      { id: "child-u", type: "user_message", runId: "child-run", ordinal: 1, status: "completed", text: "Read the docs and report back." },
+      { id: "child-a", type: "assistant_message", runId: "child-run", ordinal: 2, status: "running", text: "Reading." },
+    ],
+    thread: { id: CHILD, title: "Docs check" },
+  });
+  await withAgent(
+    fake,
+    async (context, editor) => {
+      const sessionId = await newSession(context, fake);
+      let finishParent: () => void = () => {};
+      runOnDispatch(fake, "run-1", () => {
+        fake.item("run-1", subagentItem("running"));
+        finishParent = () => {
+          fake.item("run-1", subagentItem("completed", { result: "All good." }));
+          fake.emit({ type: "run.updated", payload: { id: "run-1", status: "completed" } });
+        };
+      });
+      const reply = prompt(context, sessionId, "delegate it");
+      const inBlock = (update: acp.SessionUpdate) => devinMetaOf(update)["cognition.ai/subagent_context"] !== undefined;
+      await waitFor(() => updatesFor(editor, sessionId).some((update) => update.sessionUpdate === "agent_message_chunk" && inBlock(update)));
+
+      assert.equal(editor.notifications.some((notification) => notification.sessionId === CHILD), false, "nothing goes to a session Devin doesn't know");
+      const updates = updatesFor(editor, sessionId);
+      const opened = updates.find((update) => update.sessionUpdate === "tool_call");
+      assert.deepEqual(devinMetaOf(opened!)["cognition.ai/subagent_started"], {
+        agentId: CHILD,
+        title: "Check the docs",
+        task: "Read the docs and report back.",
+        depth: 0,
+        isBackground: false,
+      });
+      const childText = updates.find((update) => update.sessionUpdate === "agent_message_chunk" && inBlock(update))!;
+      assert.deepEqual(devinMetaOf(childText)["cognition.ai/subagent_context"], { parentAgentId: CHILD });
+      assert.ok(updates.indexOf(opened!) < updates.indexOf(childText), "the block opens before its contents");
+      for (const kind of ["subagent_update", "session_message", "session_info_update"]) {
+        assert.equal(updates.some((update) => update.sessionUpdate === kind), false, kind);
+      }
+      assert.equal(updates.some((update) => update.sessionUpdate === "user_message_chunk" && inBlock(update)), false, "the task isn't repeated as a user message");
+
+      finishParent();
+      assert.equal((await reply).stopReason, "end_turn");
+      const ended = updatesFor(editor, sessionId).filter((update) => devinMetaOf(update)["cognition.ai/subagent_completed"] !== undefined);
+      assert.equal(ended.length, 1);
+      assert.deepEqual(devinMetaOf(ended[0]!)["cognition.ai/subagent_completed"], { agentId: CHILD, success: true, summary: "All good.", depth: 0 });
+    },
+    { devinSubagents: true },
+  );
+});
+
+test("Devin's Stop on a subagent block stops the T3 task, and the adapter offers Stop only to Devin", async () => {
+  const fake = new FakeT3();
+  fake.otherThreads.set(CHILD, { runs: [{ id: "child-run", status: "running" }], turnItems: [] });
+  await withAgent(
+    fake,
+    async (context) => {
+      const sessionId = await newSession(context, fake);
+      await startThread(context, fake, sessionId);
+      fake.item("run-phone", subagentItem("running"));
+      await waitFor(() => fake.subscribedThreads.includes(CHILD));
+      await assert.rejects(context.request("_cognition.ai/subagent/cancel", { sessionId, agentId: "nope" }), /No such subagent/);
+      await assert.rejects(context.request("_cognition.ai/subagent/cancel", { sessionId: "other-session", agentId: CHILD }), /No such subagent/);
+      await context.request("_cognition.ai/subagent/cancel", { sessionId, agentId: CHILD });
+      await waitFor(() => fake.stoppedSubagents.length === 1 && fake.interrupted.length === 1);
+      assert.deepEqual(fake.stoppedSubagents, [{ threadId: THREAD, runId: "run-phone", subagentId: "node:task-1" }]);
+      assert.deepEqual(fake.interrupted, [{ threadId: CHILD, runId: "child-run" }]);
+    },
+    { devinSubagents: true },
+  );
+  const native = new FakeT3();
+  native.otherThreads.set(CHILD, { runs: [{ id: "child-run", status: "running" }], turnItems: [] });
+  await withAgent(
+    native,
+    async (context) => {
+      const sessionId = await newSession(context, native);
+      await startThread(context, native, sessionId);
+      native.item("run-phone", subagentItem("running", { origin: "provider_native", driver: "codex" }));
+      await waitFor(() => native.subscribedThreads.includes(CHILD));
+      await assert.rejects(context.request("_cognition.ai/subagent/cancel", { sessionId, agentId: CHILD }), /can't stop/);
+      assert.equal(native.stoppedSubagents.length, 0);
+    },
+    { devinSubagents: true },
+  );
+});
+
+test("an approval inside a Devin subagent block is asked on the parent's session, tagged with the block", async () => {
+  const fake = new FakeT3();
+  fake.otherThreads.set(CHILD, { runs: [{ id: "child-run", status: "running" }], turnItems: [] });
+  await withAgent(
+    fake,
+    async (context, editor) => {
+      const sessionId = await newSession(context, fake);
+      await startThread(context, fake, sessionId);
+      fake.item("run-phone", subagentItem("running"));
+      await waitFor(() => fake.subscriptions.some((subscription) => subscription.threadId === CHILD));
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      fake.emitTo(CHILD, {
+        type: "turn-item.updated",
+        runId: "child-run",
+        payload: { id: "approval-c", type: "approval_request", runId: "child-run", status: "pending", requestId: "req-c", requestKind: "command", prompt: "Allow ls?" },
+      });
+      await waitFor(() => fake.responses.length === 1);
+      assert.equal(editor.permissionRequests[0]?.sessionId, sessionId);
+      assert.deepEqual((editor.permissionRequests[0]?.toolCall._meta as Record<string, unknown>)["cognition.ai/subagent_context"], { parentAgentId: CHILD });
+      assert.deepEqual(fake.responseThreads, [CHILD]);
+    },
+    { devinSubagents: true },
+  );
+});
+
+test("a nested subagent's Devin block sits inside its parent's block", async () => {
+  const fake = new FakeT3();
+  const GRANDCHILD = "thread:subagent:grandchild-1";
+  fake.otherThreads.set(CHILD, {
+    runs: [{ id: "child-run", status: "running" }],
+    turnItems: [{ ...subagentItem("running", { id: "nested-item", subagentId: "node:nested", childThreadId: GRANDCHILD, title: "Nested" }), runId: "child-run", ordinal: 1 }],
+  });
+  fake.otherThreads.set(GRANDCHILD, { runs: [{ id: "g-run", status: "running" }], turnItems: [{ id: "g-a", type: "assistant_message", runId: "g-run", ordinal: 1, status: "running", text: "Deep." }] });
+  await withAgent(
+    fake,
+    async (context, editor) => {
+      const sessionId = await newSession(context, fake);
+      await startThread(context, fake, sessionId);
+      fake.item("run-phone", subagentItem("running"));
+      await waitFor(() => updatesFor(editor, sessionId).some((update) => update.sessionUpdate === "agent_message_chunk"));
+      const updates = updatesFor(editor, sessionId);
+      const nested = updates.find((update) => (devinMetaOf(update)["cognition.ai/subagent_started"] as { agentId?: string } | undefined)?.agentId === GRANDCHILD)!;
+      assert.deepEqual(devinMetaOf(nested)["cognition.ai/subagent_context"], { parentAgentId: CHILD });
+      assert.equal((devinMetaOf(nested)["cognition.ai/subagent_started"] as { depth: number }).depth, 1);
+      const deep = updates.find((update) => update.sessionUpdate === "agent_message_chunk")!;
+      assert.deepEqual(devinMetaOf(deep)["cognition.ai/subagent_context"], { parentAgentId: GRANDCHILD });
+    },
+    { devinSubagents: true },
+  );
+});
+
+for (const mode of ["devin", "acp"] as const) {
+  test(`a subagent that finishes after the editor's turn ended still shows as finished (${mode})`, async () => {
+    const fake = new FakeT3();
+    fake.otherThreads.set(CHILD, { runs: [{ id: "child-run", status: "running" }], turnItems: [] });
+    await withAgent(
+      fake,
+      async (context, editor) => {
+        const sessionId = await newSession(context, fake);
+        runOnDispatch(fake, "run-1", () => {
+          fake.item("run-1", subagentItem("running"));
+          fake.emit({ type: "run.updated", payload: { id: "run-1", status: "completed" } });
+        });
+        assert.equal((await prompt(context, sessionId, "delegate it")).stopReason, "end_turn");
+        await waitFor(() => fake.subscribedThreads.includes(CHILD));
+        fake.item("run-1", subagentItem("completed", { result: "Done late." }));
+        if (mode === "devin") {
+          await waitFor(() => updatesFor(editor, sessionId).some((update) => devinMetaOf(update)["cognition.ai/subagent_completed"] !== undefined));
+          const ended = updatesFor(editor, sessionId).find((update) => devinMetaOf(update)["cognition.ai/subagent_completed"] !== undefined)!;
+          assert.deepEqual(devinMetaOf(ended)["cognition.ai/subagent_completed"], { agentId: CHILD, success: true, summary: "Done late.", depth: 0 });
+        } else {
+          await waitFor(() =>
+            updatesFor(editor, sessionId).some((update) => update.sessionUpdate === "subagent_update" && isFinished((update as acp.SubagentUpdate).state)),
+          );
+        }
+        assert.equal(editor.updates.filter((update) => update.sessionUpdate === "tool_call" && !String(update.toolCallId).startsWith("subagent:")).length, 0, "no stray cards");
+      },
+      mode === "devin" ? { devinSubagents: true } : { subagents: true },
+    );
+  });
+}
+
 test("other items that name a child thread are not taken for subagents", async () => {
   const fake = new FakeT3();
   fake.otherThreads.set(CHILD, { runs: [], turnItems: [] });
@@ -3213,6 +3398,13 @@ test("revert is offered only to editors that send Devin's revert flag", async ()
       const response = await context.request(acp.methods.agent.initialize, { protocolVersion: 1, clientCapabilities: { _meta: { "cognition.ai/revert": true } } });
       assert.equal(response.agentCapabilities?._meta?.["cognition.ai/revert"], true);
       assert.equal(response.agentCapabilities?._meta?.["cognition.ai/revertHistoryRewound"], true);
+      assert.equal(response.agentCapabilities?._meta?.["cognition.ai/subagentControl"], undefined, "no Stop button without Devin's subagent blocks");
+      const both = await context.request(acp.methods.agent.initialize, {
+        protocolVersion: 1,
+        clientCapabilities: { _meta: { "cognition.ai/revert": true, "cognition.ai/subagentSupport": true } },
+      });
+      assert.equal(both.agentCapabilities?._meta?.["cognition.ai/subagentControl"], true);
+      assert.equal(both.agentCapabilities?._meta?.["cognition.ai/revert"], true);
     },
     { devin: true },
   );
