@@ -1,7 +1,7 @@
 {
   "name": "t3-acp-adapter",
   "version": "0.1.0",
-  "description": "Drive T3 Code threads from any editor that speaks the Agent Client Protocol",
+  "description": "Use T3 Code threads from Zed, Lathe and Devin Desktop through the Agent Client Protocol",
   "type": "module",
   "license": "MIT",
   "bin": {

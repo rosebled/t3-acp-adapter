@@ -1,6 +1,6 @@
 # t3-acp-adapter
 
-Use [T3 Code](https://github.com/pingdotgg/t3code) threads from any editor that supports the [Agent Client Protocol](https://agentclientprotocol.com) (ACP), such as Zed, [Lathe](https://github.com/paterschris/lathe) or Devin Desktop.
+Use [T3 Code](https://github.com/pingdotgg/t3code) threads from [Zed](https://zed.dev), [Lathe](https://github.com/paterschris/lathe) and Devin Desktop, through the [Agent Client Protocol](https://agentclientprotocol.com) (ACP).
 
 > **Disclaimer:** this is an independent community project. It is not affiliated with, endorsed by or sponsored by T3 Code, T3 Tools Inc. or Ping.gg.
 
@@ -13,7 +13,7 @@ Use [T3 Code](https://github.com/pingdotgg/t3code) threads from any editor that 
 - [T3 Code](https://github.com/pingdotgg/t3code), running on the same machine. The adapter connects to its local server at `http://127.0.0.1:3773`.
 - The `t3` CLI at `~/.t3/bin/t3`, where T3 installs it. The adapter uses it to pair with the server.
 - Node.js 22 or newer.
-- An editor that supports ACP agents, such as Zed, Lathe or Devin Desktop.
+- Zed, Lathe or Devin Desktop.
 
 ## Install
 
