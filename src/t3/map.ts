@@ -615,8 +615,11 @@ export interface QuestionForm {
  * An ACP form for a T3 question, matching how T3's own app answers: a single choice is the option's
  * value (or label), a multi-select is a list of them, and typed text replaces any choice. Undefined
  * when the question can't be asked as a form.
+ *
+ * `typedChoices`: the editor lets the user type an answer straight into a choice field (Devin's
+ * question panel), so no separate "type your own answer" field is added.
  */
-export function questionForm(item: T3TurnItem): QuestionForm | undefined {
+export function questionForm(item: T3TurnItem, options: { typedChoices?: boolean } = {}): QuestionForm | undefined {
   const questions = item.questions ?? [];
   if (questions.length === 0 || item.responseMode === "message") return undefined;
   const properties: Record<string, acp.ElicitationPropertySchema> = {};
@@ -661,12 +664,15 @@ export function questionForm(item: T3TurnItem): QuestionForm | undefined {
         items: { anyOf: oneOf },
         ...(!custom && isRequired ? { minItems: minimum } : {}),
       };
-    } else {
-      properties[choiceKey] = { type: "string", title, oneOf };
     }
-    // Without a typed alternative, the choice itself must be made.
-    if (!custom && isRequired) required.push(choiceKey);
-    if (custom) {
+    // Typed straight into the choice field (Devin), which then also carries T3's suggested answer.
+    const typedInChoice = custom && options.typedChoices === true && !multi;
+    if (!multi) {
+      properties[choiceKey] = { type: "string", title, oneOf, ...(typedInChoice && initial !== undefined ? { default: initial } : {}) };
+    }
+    // Without a typed alternative, the choice itself must be made; typed into the choice, it must be filled.
+    if ((!custom || typedInChoice) && isRequired) required.push(choiceKey);
+    if (custom && !typedInChoice) {
       properties[otherKey] = {
         type: "string",
         title: choices.length > 0 ? "Or type your own answer" : title,
@@ -684,7 +690,10 @@ export function questionForm(item: T3TurnItem): QuestionForm | undefined {
         if (picked.length === 0 && !isRequired) return { id, answer: [], required: false };
         return { id, answer: undefined, required: true };
       }
-      return { id, answer: typeof raw === "string" && values.has(raw) ? raw : undefined, required: isRequired };
+      if (typeof raw === "string" && values.has(raw)) return { id, answer: raw, required: isRequired };
+      // An editor that lets the user type into the choice itself (Devin) sends the text there.
+      const typedChoice = custom && typeof raw === "string" ? raw.trim() : "";
+      return { id, answer: typedChoice.length > 0 ? typedChoice : undefined, required: isRequired };
     });
   }
   const first = questions[0]!;

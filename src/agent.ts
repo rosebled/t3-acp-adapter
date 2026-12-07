@@ -2626,7 +2626,7 @@ export class T3AcpAgent {
    */
   private handleQuestion(session: SessionState, view: TurnView, item: T3TurnItem): void {
     if (!this.acceptsForms) return;
-    const form = questionForm(item);
+    const form = questionForm(item, { typedChoices: this.devinClient });
     if (form === undefined) return;
     const begun = this.beginRequest(session, view, item);
     if (begun === undefined) return;
