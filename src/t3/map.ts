@@ -142,7 +142,7 @@ function approvalKind(requestKind: string | undefined): acp.ToolKind {
   }
 }
 
-function fileChangePaths(item: T3TurnItem, cwd: string): string[] {
+export function fileChangePaths(item: T3TurnItem, cwd: string): string[] {
   const paths = new Set<string>();
   if (typeof item.fileName === "string" && item.fileName.length > 0) paths.add(absolutePath(cwd, item.fileName));
   for (const change of item.changes ?? []) {
@@ -288,16 +288,42 @@ export function diffHunks(diff: string): DiffHunk[] {
   return files?.length === 1 ? files[0]!.hunks : [];
 }
 
+/** One change an agent's edit made: in `path`, `newText` replaced `oldText` (null for a file it created). */
+export interface FileEdit {
+  readonly path: string;
+  readonly oldText: string | null;
+  readonly newText: string;
+  /** From a diff, so both texts are whole lines; an edit tool's snippets can start or end mid-line. */
+  readonly wholeLines: boolean;
+}
+
+/**
+ * The changes a `file_change` item made, from its snippets or its diff; undefined when it carries
+ * neither in a form tied to its files (only a list of changed paths, or a diff that doesn't parse).
+ */
+export function fileEdits(item: T3TurnItem, cwd: string): FileEdit[] | undefined {
+  const paths = fileChangePaths(item, cwd);
+  if (paths.length === 0) return undefined;
+  if (typeof item.oldStr === "string" && typeof item.newStr === "string") {
+    return [{ path: paths[0]!, oldText: item.oldStr, newText: item.newStr, wholeLines: false }];
+  }
+  if (typeof item.diffStr !== "string" || item.diffStr.length === 0) return undefined;
+  return fileDiffContent(item.diffStr, paths, cwd)?.map((content) => {
+    const diff = content as acp.Diff;
+    return { path: diff.path, oldText: diff.oldText ?? null, newText: diff.newText, wholeLines: true };
+  });
+}
+
 function describeFileChange(item: T3TurnItem, cwd: string): ToolCallDescriptor | undefined {
   const paths = fileChangePaths(item, cwd);
   if (paths.length === 0) return undefined;
   const primary = paths[0]!;
   const content: acp.ToolCallContent[] = [];
-  if (typeof item.oldStr === "string" && typeof item.newStr === "string") {
-    content.push({ type: "diff", path: primary, oldText: item.oldStr, newText: item.newStr });
+  const edits = fileEdits(item, cwd);
+  if (edits !== undefined) {
+    for (const edit of edits) content.push({ type: "diff", path: edit.path, oldText: edit.oldText, newText: edit.newText });
   } else if (typeof item.diffStr === "string" && item.diffStr.length > 0) {
-    const diffs = fileDiffContent(item.diffStr, paths, cwd);
-    content.push(...(diffs ?? [textContent(item.diffStr)]));
+    content.push(textContent(item.diffStr));
   }
   return {
     toolCallId: toolCallIdFor(item),

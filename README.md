@@ -85,7 +85,7 @@ Devin doesn't support ACP subagents, so subagents show as plain cards with their
 
 In Devin, a message's toolbar also has **Revert** and **Fork**:
 
-- **Revert** rewinds the T3 thread to just before that message, the same as T3's own rewind, and puts the message back in the prompt box. If the turns after it changed files, Devin lists them; leave **Apply these reverts** ticked to restore them too. T3 restores files only when no other thread works in the same folder; otherwise untick it to rewind only the conversation.
+- **Revert** rewinds the T3 thread to just before that message, the same as T3's own rewind, and puts the message back in the prompt box. If the turns after it changed files, Devin lists them; leave **Apply these reverts** ticked to restore them too, or untick it to rewind only the conversation. T3 restores the whole folder only when the thread has its own worktree that no other thread works in. Elsewhere the adapter takes back the agent's own edits instead, only the lines it changed: changes made by commands it ran stay, and a file you've edited since is left as it is (Devin's dialog says which).
 - **Fork** copies the thread up to that message into a new T3 thread and opens it.
 
 Reopened threads show each message's original time.
@@ -116,6 +116,8 @@ Images pasted or @-mentioned in the editor go to T3 as message attachments (PNG,
 
 The editor's `/` menu lists what T3's composer offers for the session's model in that project: the provider's slash commands (such as `/compact`) and the skills you can invoke. It follows the model menu when you switch providers. Commands go to T3 as typed; a skill picked from the menu is sent as T3's `$skill` mention.
 
+The menu also has the adapter's own `/undo-edits`, which T3 never sees: it takes back the file edits of T3's last turn that made any, only the lines the agent changed, and says in the chat what it undid. Run it again to undo the turn before. Like Revert's fallback, it leaves changes made by commands, and files edited since, as they are.
+
 Subagents and delegated tasks show as ACP subagents in editors that support them (Zed and Lathe): a card in the parent thread that opens the subagent's own T3 thread, streaming live, with its approval prompts and a Stop button for Claude subagents and T3 delegated tasks. Reopening a thread replays its subagents too. A finished subagent's thread stops being watched until it runs again. Editors without subagent support, and tasks running on another machine, get a plain card with the task's result.
 
 ## Development
@@ -127,7 +129,7 @@ npm run smoke   # end-to-end check against your real local T3 server; archives t
 
 ## Not done yet
 
-- Rewinding to an earlier message mapped to T3's checkpoint rollback.
+- Rewinding to an earlier message from Lathe and Zed (their rewind is local-only; Devin's Revert does it).
 
 ## Why
 

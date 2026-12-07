@@ -22,6 +22,9 @@ import {
 } from "./t3/client.js";
 import {
   DeltaTracker,
+  fileChangePaths,
+  fileEdits,
+  type FileEdit,
   approvalOptions,
   questionForm,
   describeToolItem,
@@ -50,6 +53,7 @@ import {
 } from "./t3/models.js";
 import type { RpcStream } from "./t3/socket.js";
 import { filesChangedAfter, restoreOverlap, revertSteps, type RevertFile, type RevertStep } from "./t3/revert.js";
+import { undoEdits, type UndoOutcome } from "./t3/undo.js";
 
 type RunOutcome = "completed" | "failed" | "cancelled";
 
@@ -204,6 +208,48 @@ function devinStep(step: RevertStep, index: number): Record<string, unknown> {
     forkTargetNodeId: step.runOrdinal,
     summary: step.summary,
   };
+}
+
+const NO_SNAPSHOT = "T3 has no snapshot of your files from before this message";
+
+/** The runs a rewind to before the message of run `runOrdinal` takes away: that one and every later one. */
+function rewoundRunIds(projection: unknown, runOrdinal: number): Set<string> {
+  const runs = isObject(projection) && Array.isArray(projection.runs) ? projection.runs : [];
+  const ids = new Set<string>();
+  for (const run of runs) {
+    if (!isObject(run) || typeof run.id !== "string" || typeof run.ordinal !== "number") continue;
+    if (run.ordinal >= runOrdinal && run.status !== "rolled_back") ids.add(run.id);
+  }
+  return ids;
+}
+
+/** `text` cut to about `limit` characters at a word, with an ellipsis when cut. */
+function shortened(text: string, limit: number): string {
+  if (text.length <= limit) return text;
+  const cut = text.slice(0, limit);
+  const space = cut.lastIndexOf(" ");
+  return `${(space > limit / 2 ? cut.slice(0, space) : cut).trimEnd()}\u2026`;
+}
+
+/** One file's part of one T3 edit item, as `/undo-edits` records what it undid. */
+function undoKey(itemId: string, filePath: string): string {
+  return `${itemId}\n${filePath}`;
+}
+
+function itemOrdinal(item: T3TurnItem): number {
+  const ordinal = (item as { ordinal?: unknown }).ordinal;
+  return typeof ordinal === "number" ? ordinal : 0;
+}
+
+function outcomeReason(outcome: UndoOutcome): string {
+  return outcome.status === "skipped" ? outcome.reason : outcome.status === "failed" ? outcome.error : "";
+}
+
+/** An undo outcome as Devin's revert result lists it. */
+function devinOutcome(outcome: UndoOutcome): Record<string, unknown> {
+  if (outcome.status === "skipped") return { path: outcome.path, status: "skipped", reason: outcome.reason };
+  if (outcome.status === "failed") return { path: outcome.path, status: "failed", error: outcome.error };
+  return { path: outcome.path, status: "success" };
 }
 
 /** Whether the thread runs in a folder of its own; T3 never restores files in the shared project folder. */
@@ -397,6 +443,10 @@ interface SessionState {
   revertStepsGeneration: number;
   /** Set while a rewind runs: prompts and a second rewind wait for it to finish. */
   rewinding: boolean;
+  /** File edits `/undo-edits` already took back: one key per T3 item and file, from `undoKey`. */
+  readonly undoneEdits: Set<string>;
+  /** Runs `/undo-edits` already went through, whether or not it could undo all their edits. */
+  readonly undoneRuns: Set<string>;
   /** While history is replayed, when T3 made the item being shown; Devin shows it as the entry's time. */
   replayTime: string | undefined;
 }
@@ -477,6 +527,8 @@ function createSessionState(
     revertStepsTimer: undefined,
     revertStepsGeneration: 0,
     rewinding: false,
+    undoneEdits: new Set(),
+    undoneRuns: new Set(),
     replayTime: undefined,
   };
 }
@@ -571,6 +623,13 @@ const LIST_PAGE_SIZE = 50;
 const LIST_SNAPSHOT_REUSE_MS = 30_000;
 /** Full turn items fetched at once while replaying a long thread. */
 const MAX_PARALLEL_ITEM_FETCHES = 6;
+
+/** The adapter's own command: takes back the file edits of T3's last turn, never sent to T3. */
+const UNDO_EDITS_COMMAND: acp.AvailableCommand = {
+  name: "undo-edits",
+  description: "Undo the file edits from T3's last turn that has any (only the lines it changed); again for the turn before",
+};
+const UNDO_EDITS_PATTERN = /^\s*\/undo-edits\s*$/i;
 /** How long a provider's command list is reused, as T3's own composer does. */
 const CATALOG_TTL_MS = 5 * 60_000;
 const CATALOG_PENDING_RETRY_MS = 3_000;
@@ -1215,7 +1274,8 @@ export class T3AcpAgent {
   /** Tells the editor the `/` menu when it differs from what it has, once the session is announced. */
   private deliverCommands(session: SessionState): void {
     if (!session.announced || session.closed) return;
-    const commands = session.commands.commands;
+    const own = session.subagent === undefined ? [UNDO_EDITS_COMMAND] : [];
+    const commands = [...own, ...session.commands.commands.filter((command) => !own.some((mine) => mine.name === command.name))];
     if (sameCommands(session.sentCommands, commands)) return;
     session.sentCommands = commands;
     this.notifyUpdate(session, { sessionUpdate: "available_commands_update", availableCommands: commands });
@@ -1456,7 +1516,9 @@ export class T3AcpAgent {
       throw new acp.RequestError(-32603, "A T3 run is already active in this session.");
     }
     if (session.rewinding) throw new acp.RequestError(-32603, "The thread is being rewound; send the message once that finishes.");
-    const text = withSkillMention(promptFromBlocks(params.prompt, readSavedFile), session.commands);
+    const typed = promptFromBlocks(params.prompt, readSavedFile);
+    if (UNDO_EDITS_PATTERN.test(typed) && params.prompt.every((block) => block.type !== "image")) return this.undoLastEdits(session);
+    const text = withSkillMention(typed, session.commands);
     let images: ImageUpload[];
     try {
       images = imagesFromBlocks(params.prompt);
@@ -1523,6 +1585,75 @@ export class T3AcpAgent {
       if (session.lostTimer !== undefined) clearTimeout(session.lostTimer);
       session.lostTimer = undefined;
       session.active = undefined;
+    }
+  }
+
+  /**
+   * `/undo-edits`: takes back the file edits of the newest turn that has some not yet undone, putting
+   * back only the lines the agent changed. Answers in the chat; T3 never sees the command.
+   */
+  private async undoLastEdits(session: SessionState): Promise<acp.PromptResponse> {
+    const say = async (text: string) => {
+      this.notifyUpdate(session, { sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+      await session.notifications;
+      return { stopReason: "end_turn" as const };
+    };
+    await session.ready;
+    if (session.closed) throw new acp.RequestError(-32602, `Unknown session ${session.sessionId}.`);
+    if (session.threadId === undefined) return say("Nothing to undo: T3 hasn't edited any files in this thread yet.");
+    if (session.active !== undefined || [...session.runs.values()].some((status) => isActiveRunStatus(status))) {
+      return say("T3 is still working in this thread. Wait for it to finish, or stop it, then run /undo-edits again.");
+    }
+    if (session.rewinding) throw new acp.RequestError(-32603, "The thread is being rewound; try again once that finishes.");
+    session.rewinding = true;
+    try {
+      const threadId = session.threadId;
+      const projection = await this.client.threadProjection(threadId, ["runs", "messages", "turnItems"]);
+      this.ensureOpen(session);
+      const allRuns = (isObject(projection) && Array.isArray(projection.runs) ? projection.runs : []).filter(
+        (run): run is Record<string, unknown> => isObject(run) && typeof run.id === "string" && typeof run.ordinal === "number",
+      );
+      if (allRuns.some((run) => isActiveRunStatus(run.status))) {
+        return say("T3 is still working in this thread. Wait for it to finish, or stop it, then run /undo-edits again.");
+      }
+      const runs = allRuns
+        .filter((run) => run.status !== "rolled_back")
+        .sort((left, right) => (right.ordinal as number) - (left.ordinal as number));
+      const items = isObject(projection) && Array.isArray(projection.turnItems) ? (projection.turnItems as T3TurnItem[]) : [];
+      const run = runs.find((candidate) =>
+        items.some(
+          (item) =>
+            item.type === "file_change" && item.status === "completed" && item.runId === candidate.id,
+        ) && !session.undoneRuns.has(candidate.id as string),
+      );
+      if (run === undefined) return say("Nothing to undo: T3 made no file edits in this thread that haven't been undone already.");
+      const found = await this.agentEditsOf(session, new Set([run.id as string]), session.undoneEdits);
+      this.ensureOpen(session);
+      const outcomes = await undoEdits(found.edits);
+      session.undoneRuns.add(run.id as string);
+      // Only edits actually taken back count as undone: a later revert still reports, and stops at, the rest.
+      const undone = new Set(outcomes.filter((outcome) => outcome.status === "success").map((outcome) => outcome.path));
+      for (const { key, path: filePath } of found.keys) if (undone.has(filePath)) session.undoneEdits.add(key);
+      if (outcomes.length === 0 && found.unknown.length === 0) {
+        return say("Couldn't undo T3's file edits from that turn: T3 didn't record which files they were in. Run /undo-edits again to undo the turn before.");
+      }
+      const messages = isObject(projection) && Array.isArray(projection.messages) ? projection.messages : [];
+      const message = messages.find((candidate) => isObject(candidate) && candidate.id === run.userMessageId);
+      const asked = isObject(message) && typeof message.text === "string" ? shortened(firstLine(message.text), 60) : undefined;
+      const lines = [
+        `${outcomes.some((outcome) => outcome.status === "success") ? "Undid" : "Couldn't undo"} T3's file edits from the turn for ${asked === undefined ? "an earlier message" : `\u201c${asked}\u201d`}:`,
+        ...outcomes.map((outcome) =>
+          outcome.status === "success"
+            ? `- ${this.shownPath(session, outcome.path)}: ${found.created.has(outcome.path) ? "deleted (T3 created it)" : "undone"}`
+            : `- ${this.shownPath(session, outcome.path)}: left as it is, because ${outcomeReason(outcome)}`,
+        ),
+        ...found.unknown.map((filePath) => `- ${this.shownPath(session, filePath)}: left as it is, because T3 didn't keep the text of an edit to it`),
+        "",
+        "Changes made by commands it ran aren't undone. Run /undo-edits again to undo the turn before.",
+      ];
+      return say(lines.join("\n"));
+    } finally {
+      session.rewinding = false;
     }
   }
 
@@ -2734,24 +2865,104 @@ export class T3AcpAgent {
     const { steps, projection } = await this.revertStepsOf(session);
     const step = this.findRevertStep(steps, params, "revert");
     const { files } = filesChangedAfter(projection, step.turnCount);
-    if (files.length === 0) return { fileActions: [], conflicts: [], irreversibleWarnings: [] };
-    const blocked = step.canRestoreFiles
-      ? await this.fileRestoreBlocked(session, projection)
-      : "T3 has no snapshot of your files from before this message, so only the conversation is rewound; files stay as they are.";
-    if (blocked !== undefined) {
-      return { fileActions: [], conflicts: [], irreversibleWarnings: [{ toolName: "T3 Code", description: blocked }] };
+    let blocked: string | undefined;
+    if (!step.canRestoreFiles) blocked = NO_SNAPSHOT;
+    // T3's snapshots show no file changed after this message.
+    else if (files.length === 0) return { fileActions: [], conflicts: [], irreversibleWarnings: [] };
+    else blocked = await this.fileRestoreBlocked(session, projection);
+    if (blocked === undefined) return { fileActions: files.map(devinFileAction), conflicts: [], irreversibleWarnings: [] };
+
+    // T3 can't put the folder back: preview undoing the agent's own edits instead.
+    const found = await this.agentEditsOf(session, rewoundRunIds(projection, step.runOrdinal), session.undoneEdits);
+    const outcomes = await undoEdits(found.edits, { dryRun: true });
+    const fileActions = outcomes.flatMap((outcome) =>
+      outcome.status === "success"
+        ? [{ path: this.shownPath(session, outcome.path), kind: found.created.has(outcome.path) ? { type: "delete" } : { type: "restore", originalContent: "" } }]
+        : [],
+    );
+    const warnings: Array<{ toolName: string; description: string }> = [];
+    if (outcomes.length === 0 && found.unknown.length === 0) {
+      if (files.length > 0) warnings.push({ toolName: "T3 Code", description: `${blocked}, so only the conversation is rewound; files stay as they are.` });
+    } else {
+      warnings.push({
+        toolName: "T3 Code",
+        description: `Changes made by commands the agent ran stay: ${blocked}, so only the agent's own edits are taken back (just the lines it changed).`,
+      });
     }
-    return { fileActions: files.map(devinFileAction), conflicts: [], irreversibleWarnings: [] };
+    for (const outcome of outcomes) {
+      if (outcome.status !== "success") {
+        warnings.push({ toolName: "T3 Code", description: `${this.shownPath(session, outcome.path)} stays as it is: ${outcomeReason(outcome)}.` });
+      }
+    }
+    for (const filePath of found.unknown) {
+      warnings.push({ toolName: "T3 Code", description: `${this.shownPath(session, filePath)} stays as it is: T3 didn't keep the text of an edit to it.` });
+    }
+    return { fileActions, conflicts: [], irreversibleWarnings: warnings };
+  }
+
+  /** A path as the user knows it: relative to the thread's folder when inside it. */
+  private shownPath(session: SessionState, filePath: string): string {
+    const relative = path.relative(session.folder, filePath);
+    const outside = relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative);
+    return relative !== "" && !outside ? relative : filePath;
   }
 
   /**
-   * Why T3 would refuse to restore files for this thread, as the preview tells the user; undefined when
-   * it should restore them. T3 restores only in a folder of the thread's own that no other thread works in.
+   * The agent's finished file edits in the given runs, oldest first, from T3's full items (its thread
+   * data leaves the text out). Rewound runs drop out of T3's data, so this must run before a rewind.
+   */
+  private async agentEditsOf(
+    session: SessionState,
+    runIds: ReadonlySet<string>,
+    skip: ReadonlySet<string> = new Set(),
+  ): Promise<{ edits: FileEdit[]; keys: Array<{ key: string; path: string }>; created: Set<string>; unknown: string[] }> {
+    const found = {
+      edits: [] as FileEdit[],
+      keys: [] as Array<{ key: string; path: string }>,
+      created: new Set<string>(),
+      unknown: [] as string[],
+    };
+    if (runIds.size === 0) return found;
+    const unknown = new Set<string>();
+    const threadId = threadOf(session);
+    const projection = await this.client.threadProjection(threadId, ["turnItems"]);
+    const items = (isObject(projection) && Array.isArray(projection.turnItems) ? (projection.turnItems as T3TurnItem[]) : [])
+      .filter((item) => item.type === "file_change" && item.status === "completed" && typeof item.id === "string")
+      .filter((item) => typeof item.runId === "string" && runIds.has(item.runId))
+      .sort((left, right) => itemOrdinal(left) - itemOrdinal(right));
+    const fulls = await Promise.all(items.map((item) => this.limitFetch(() => this.client.turnItem(threadId, item.id!))));
+    for (const [index, item] of items.entries()) {
+      const full = fulls[index];
+      const edits = isObject(full) ? fileEdits(full as T3TurnItem, session.folder) : undefined;
+      const paths = new Set(fileChangePaths(item, session.folder));
+      if (isObject(full)) for (const filePath of fileChangePaths(full as T3TurnItem, session.folder)) paths.add(filePath);
+      // Files the item names but has no edit text for.
+      for (const edit of edits ?? []) paths.delete(edit.path);
+      for (const filePath of paths) if (!skip.has(undoKey(item.id!, filePath))) unknown.add(filePath);
+      if (edits === undefined) continue;
+      for (const edit of edits) {
+        // Undone already by /undo-edits.
+        const key = undoKey(item.id!, edit.path);
+        if (skip.has(key)) continue;
+        if (!found.keys.some((entry) => entry.key === key)) found.keys.push({ key, path: edit.path });
+        // A file whose first edit created it is deleted when everything is taken back.
+        if (edit.oldText === null && !found.edits.some((earlier) => earlier.path === edit.path)) found.created.add(edit.path);
+        found.edits.push(edit);
+      }
+    }
+    // A file with an edit whose text T3 didn't keep is left whole: undoing only some of its edits could garble it.
+    found.edits = found.edits.filter((edit) => !unknown.has(edit.path));
+    for (const filePath of unknown) found.created.delete(filePath);
+    found.unknown = [...unknown];
+    return found;
+  }
+
+  /**
+   * Why T3 would refuse to restore files for this thread; undefined when it should restore them.
+   * T3 restores only in a folder of the thread's own that no other thread works in.
    */
   private async fileRestoreBlocked(session: SessionState, projection: unknown): Promise<string | undefined> {
-    if (!hasOwnFolder(projection)) {
-      return "T3 restores files only for a thread with its own worktree, so only the conversation is rewound; files stay as they are.";
-    }
+    if (!hasOwnFolder(projection)) return "T3 restores files only for a thread with its own worktree";
     const worktreePath = (projection as { thread: { worktreePath: string } }).thread.worktreePath;
     let overlap: string | undefined;
     try {
@@ -2762,7 +2973,7 @@ export class T3AcpAgent {
       return undefined;
     }
     if (overlap === undefined) return undefined;
-    return `T3 restores files only where no other T3 thread works, and another thread works in ${overlap}, so only the conversation is rewound; files stay as they are.`;
+    return `T3 restores files only where no other T3 thread works, and another thread works in ${overlap}`;
   }
 
   /** Waits for a run Devin just stopped to end: T3 rewinds only settled history. */
@@ -2790,22 +3001,43 @@ export class T3AcpAgent {
       this.ensureOpen(session);
       const step = this.findRevertStep(steps, params, "revert");
       const threadId = threadOf(session);
-      const restoreFiles = params.skipFileUndo !== true && step.canRestoreFiles && (await this.fileRestoreBlocked(session, projection)) === undefined;
+      // As the preview shows: where T3's snapshots show no file changed after the message, files stay.
+      const wantFiles = params.skipFileUndo !== true && !(step.canRestoreFiles && filesChangedAfter(projection, step.turnCount).files.length === 0);
+      let restoreFiles = wantFiles && step.canRestoreFiles && (await this.fileRestoreBlocked(session, projection)) === undefined;
       this.ensureOpen(session);
-      const files = restoreFiles ? filesChangedAfter(projection, step.turnCount).files : [];
-      info(`rewinding T3 thread ${threadId} to before message ${step.userMessageId}${restoreFiles ? " with files" : ""}`);
+      // Where T3 can't put the folder back, the agent's own edits are taken back instead. T3 drops
+      // rewound runs from its data, so they are read before rewinding.
+      const runIds = rewoundRunIds(projection, step.runOrdinal);
+      let fallback = wantFiles && !restoreFiles ? await this.agentEditsOf(session, runIds, session.undoneEdits) : undefined;
+      this.ensureOpen(session);
+      const how = restoreFiles ? " with files" : fallback !== undefined ? ", undoing the agent's edits" : "";
+      info(`rewinding T3 thread ${threadId} to before message ${step.userMessageId}${how}`);
       let commandId: string;
       try {
         commandId = await this.client.rollbackThread(threadId, step.scopeId, step.checkpointId, restoreFiles);
       } catch (error) {
         const reason = describeError(error);
-        // T3 restores files only where no other thread works; its message names its own UI's option.
-        if (restoreFiles && /isolated worktree/i.test(reason)) {
-          throw new acp.RequestError(-32603, "T3 can't restore files here because other threads work in this folder. Untick \"Apply these reverts\" to rewind only the conversation.");
+        // T3 restores files only where no other thread works, which the check above can miss.
+        if (!restoreFiles || !/isolated worktree/i.test(reason)) throw new acp.RequestError(-32603, reason);
+        debug(`T3 refused to restore files (${reason}); undoing the agent's edits instead`);
+        restoreFiles = false;
+        fallback = await this.agentEditsOf(session, runIds, session.undoneEdits);
+        this.ensureOpen(session);
+        try {
+          commandId = await this.client.rollbackThread(threadId, step.scopeId, step.checkpointId, false);
+        } catch (retryError) {
+          throw new acp.RequestError(-32603, describeError(retryError));
         }
-        throw new acp.RequestError(-32603, reason);
       }
       await this.waitForRollback(session, threadId, step.runId, commandId);
+      const outcomes: Array<Record<string, unknown>> = restoreFiles
+        ? filesChangedAfter(projection, step.turnCount).files.map((file) => ({ path: file.path, status: "success" }))
+        : fallback === undefined
+          ? []
+          : [
+              ...(await undoEdits(fallback.edits)).map((outcome) => devinOutcome({ ...outcome, path: this.shownPath(session, outcome.path) })),
+              ...fallback.unknown.map((filePath) => ({ path: this.shownPath(session, filePath), status: "skipped", reason: "T3 didn't keep the text of an edit to it" })),
+            ];
       // A step listing started before the rewind must not bring the removed messages back.
       session.revertStepsGeneration += 1;
       this.notifyExtension(session, DEVIN_REVERT.historyRewound, {
@@ -2815,7 +3047,7 @@ export class T3AcpAgent {
       });
       this.scheduleRevertSteps(session);
       await session.notifications;
-      return { forkedSessionId: session.sessionId, outcomes: files.map((file) => ({ path: file.path, status: "success" })) };
+      return { forkedSessionId: session.sessionId, outcomes };
     } finally {
       session.rewinding = false;
     }

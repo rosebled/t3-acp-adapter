@@ -1,0 +1,130 @@
+/**
+ * Undoing an agent's file edits by putting back the text each edit replaced, newest first. Unlike
+ * T3's checkpoint restore, which rewinds a whole folder, this touches only what the agent changed,
+ * so it is safe where other threads or the user also work. A file is changed all or nothing: when
+ * any of its edits can't be placed (its text changed since, or appears more than once), the file is
+ * left as it is and reported as skipped.
+ */
+
+import { promises as fs } from "node:fs";
+
+import type { FileEdit } from "./map.js";
+
+export type UndoOutcome =
+  | { readonly path: string; readonly status: "success" }
+  | { readonly path: string; readonly status: "skipped"; readonly reason: string }
+  | { readonly path: string; readonly status: "failed"; readonly error: string };
+
+/** File access, replaceable in tests. A missing file reads as null. */
+export interface UndoFiles {
+  read(path: string): Promise<string | null>;
+  write(path: string, text: string): Promise<void>;
+  remove(path: string): Promise<void>;
+}
+
+export const diskFiles: UndoFiles = {
+  async read(path) {
+    try {
+      return await fs.readFile(path, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw error;
+    }
+  },
+  write: (path, text) => fs.writeFile(path, text, "utf8"),
+  async remove(path) {
+    await fs.rm(path, { force: true });
+  },
+};
+
+/** Thrown inside one file's undo when an edit can't be put back; the file is then left alone. */
+class Skip extends Error {}
+
+/** Where `needle` occurs in `text`, at line boundaries when `wholeLines`. */
+function occurrences(text: string, needle: string, wholeLines: boolean): number[] {
+  const found: number[] = [];
+  for (let index = text.indexOf(needle); index !== -1; index = text.indexOf(needle, index + 1)) {
+    if (wholeLines) {
+      const end = index + needle.length;
+      const startsLine = index === 0 || text[index - 1] === "\n";
+      const endsLine = end === text.length || text[end] === "\n" || text[end] === "\r";
+      if (!startsLine || !endsLine) continue;
+    }
+    found.push(index);
+  }
+  return found;
+}
+
+/** The text with one edit taken back, or Skip when that can't be done safely. */
+function undoOne(text: string | null, edit: FileEdit): string | null {
+  // Diffs drop carriage returns; match a Windows file's line endings.
+  const crlf = text !== null && text.includes("\r\n");
+  const lines = (value: string) => (crlf && !value.includes("\r") ? value.replace(/\n/g, "\r\n") : value);
+  const newText = lines(edit.newText);
+  if (edit.oldText === null) {
+    // A file the agent created: delete it, unless someone changed it since.
+    if (text === null) return null;
+    if (text === newText || text === edit.newText) return null;
+    throw new Skip("the file the agent created was changed since");
+  }
+  const oldText = lines(edit.oldText);
+  if (text === null) throw new Skip("the file no longer exists");
+  if (newText === oldText) return text;
+  if (newText === "") throw new Skip("the agent only removed text there, and where it was can't be told");
+  const found = occurrences(text, newText, edit.wholeLines);
+  if (found.length === 0) throw new Skip("the agent's change was edited since");
+  if (found.length > 1) throw new Skip("the agent's change appears more than once, so which to undo can't be told");
+  const at = found[0]!;
+  let end = at + newText.length;
+  let start = at;
+  if (edit.wholeLines && oldText === "") {
+    // Lines the agent only added: take their line ending with them, or the one before at the end of the file.
+    const ending = /^\r?\n/.exec(text.slice(end));
+    if (ending !== null) end += ending[0].length;
+    else if (at > 0) start -= text.slice(0, at).endsWith("\r\n") ? 2 : 1;
+  }
+  return text.slice(0, start) + oldText + text.slice(end);
+}
+
+/**
+ * Takes back `edits` (in the order the agent made them), one outcome per file in the order files
+ * were first edited. With `dryRun`, works out the outcomes without writing anything.
+ */
+export async function undoEdits(edits: ReadonlyArray<FileEdit>, options: { dryRun?: boolean; files?: UndoFiles } = {}): Promise<UndoOutcome[]> {
+  const files = options.files ?? diskFiles;
+  const byFile = new Map<string, FileEdit[]>();
+  for (const edit of edits) {
+    const list = byFile.get(edit.path) ?? [];
+    list.push(edit);
+    byFile.set(edit.path, list);
+  }
+  const outcomes: UndoOutcome[] = [];
+  for (const [path, fileEdits] of byFile) {
+    let original: string | null;
+    try {
+      original = await files.read(path);
+    } catch (error) {
+      outcomes.push({ path, status: "failed", error: (error as Error).message });
+      continue;
+    }
+    let text = original;
+    try {
+      for (const edit of [...fileEdits].reverse()) text = undoOne(text, edit);
+    } catch (error) {
+      if (!(error instanceof Skip)) throw error;
+      outcomes.push({ path, status: "skipped", reason: error.message });
+      continue;
+    }
+    if (!options.dryRun && text !== original) {
+      try {
+        if (text === null) await files.remove(path);
+        else await files.write(path, text);
+      } catch (error) {
+        outcomes.push({ path, status: "failed", error: (error as Error).message });
+        continue;
+      }
+    }
+    outcomes.push({ path, status: "success" });
+  }
+  return outcomes;
+}

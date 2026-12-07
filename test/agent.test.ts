@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -244,7 +244,9 @@ class FakeT3 {
 }
 
 interface Editor {
+  /** Every update but the `/` menu's, which goes to `menus`. */
   readonly updates: acp.SessionUpdate[];
+  readonly menus: acp.AvailableCommandsUpdate[];
   /** Every update with the session it was sent for. */
   readonly notifications: acp.SessionNotification[];
   readonly permissionRequests: acp.RequestPermissionRequest[];
@@ -268,6 +270,7 @@ async function withAgent(
   const agent = new T3AcpAgent({ ignoreReplayedChoicesMs: 0, rollbackPollMs: 5, ...agentOptions }, fake.api());
   const editor: Editor = {
     updates: [],
+    menus: [],
     notifications: [],
     permissionRequests: [],
     withdrawn: 0,
@@ -284,7 +287,9 @@ async function withAgent(
     });
   }
   app.onNotification(acp.methods.client.session.update, (context) => {
-    editor.updates.push(context.params.update);
+    const update = context.params.update;
+    if (update.sessionUpdate === "available_commands_update") editor.menus.push(update);
+    else editor.updates.push(update);
     editor.notifications.push(context.params);
   });
   app.onRequest(acp.methods.client.session.requestPermission, (context) => {
@@ -3003,9 +3008,8 @@ test("closing a session while its history's images load ends the load at once", 
 });
 
 function commandsOf(editor: Editor): string[][] {
-  return editor.updates
-    .filter((update): update is acp.AvailableCommandsUpdate & { sessionUpdate: "available_commands_update" } => update.sessionUpdate === "available_commands_update")
-    .map((update) => update.availableCommands.map((command) => command.name));
+  // The adapter's own /undo-edits leads every menu; these tests are about T3's commands.
+  return editor.menus.map((update) => update.availableCommands.map((command) => command.name).filter((name) => name !== "undo-edits"));
 }
 
 test("the editor's / menu lists T3's commands and skills, and follows the model's provider", async () => {
@@ -3031,8 +3035,10 @@ test("the editor's / menu lists T3's commands and skills, and follows the model'
   await withAgent(fake, async (context, editor) => {
     const sessionId = await newSession(context, fake);
     await waitFor(() => commandsOf(editor).length === 1);
-    const update = editor.updates.find((candidate) => candidate.sessionUpdate === "available_commands_update") as acp.AvailableCommandsUpdate;
+    const update = editor.menus[0]!;
     assert.deepEqual(update.availableCommands, [
+      // The adapter's own command, which never reaches T3.
+      { name: "undo-edits", description: "Undo the file edits from T3's last turn that has any (only the lines it changed); again for the turn before" },
       { name: "compact", description: "Summarize", input: { hint: "<instructions>" } },
       { name: "review", description: "" },
       { name: "deploy", description: "Ship it" },
@@ -3313,37 +3319,101 @@ test("Devin's fork copies the thread up to the message into a new T3 thread", as
   );
 });
 
-test("Devin's revert rewinds only the conversation where T3 can't restore files", async () => {
+/** Agent edits in runs 1-3 of the revertable thread, with the files as they are now on disk. */
+function agentEdits(fake: FakeT3): { notes: string; created: string; edited: string } {
+  const notes = path.join(fake.workspace, "notes.txt");
+  const created = path.join(fake.workspace, "new.txt");
+  const edited = path.join(fake.workspace, "edited.txt");
+  writeFileSync(notes, "alpha\nbeta\ngamma\n");
+  writeFileSync(created, "hi\n");
+  // Run 2 set x = 2; the user changed it again since.
+  writeFileSync(edited, "x = 3\n");
+  const edits: Array<Record<string, unknown>> = [
+    { id: "e1", runId: "run-1", ordinal: 10, fileName: notes, diffStr: "--- a\n+++ b\n@@ -1,1 +1,2 @@\n alpha\n+beta\n" },
+    { id: "e2", runId: "run-2", ordinal: 20, fileName: notes, diffStr: "--- a\n+++ b\n@@ -1,2 +1,3 @@\n alpha\n beta\n+gamma\n" },
+    { id: "e3", runId: "run-2", ordinal: 21, fileName: edited, oldStr: "x = 1", newStr: "x = 2" },
+    { id: "e4", runId: "run-3", ordinal: 30, fileName: created, diffStr: "--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1,1 @@\n+hi\n" },
+    // An edit that failed changed nothing.
+    { id: "e5", runId: "run-3", ordinal: 31, status: "failed", fileName: notes, oldStr: "alpha", newStr: "ALPHA" },
+  ];
+  // T3's thread data leaves the edit text out; the full items have it.
+  fake.projection.turnItems = edits.map(({ diffStr: _diff, oldStr: _old, newStr: _new, ...item }) => ({ type: "file_change", status: "completed", ...item }));
+  for (const edit of edits) fake.fullItems.set(edit.id as string, { type: "file_change", status: "completed", ...edit });
+  return { notes, created, edited };
+}
+
+test("where T3 can't restore files, Devin's revert takes back the agent's own edits instead", async () => {
   const fake = new FakeT3();
   revertableThread(fake);
   // A thread in the shared project folder: T3 never restores files there.
   fake.projection.thread = { id: "t-rev", worktreePath: null };
+  const { notes, created, edited } = agentEdits(fake);
   await withAgent(
     fake,
     async (context) => {
       await loadDevinThread(context, fake);
-      const preview = (await context.request("_cognition.ai/revert/preview", { sessionId: "t-rev", userMessageId: "msg-1" })) as Record<string, unknown>;
-      assert.deepEqual(preview.fileActions, []);
-      assert.match(String((preview.irreversibleWarnings as Array<{ description: string }>)[0]?.description), /own worktree/);
-      await context.request("_cognition.ai/revert/execute", { sessionId: "t-rev", userMessageId: "msg-2" });
+      const preview = (await context.request("_cognition.ai/revert/preview", { sessionId: "t-rev", userMessageId: "msg-2" })) as Record<string, unknown>;
+      assert.deepEqual(preview.fileActions, [
+        { path: "notes.txt", kind: { type: "restore", originalContent: "" } },
+        { path: "new.txt", kind: { type: "delete" } },
+      ]);
+      const warnings = (preview.irreversibleWarnings as Array<{ description: string }>).map((warning) => warning.description);
+      assert.match(warnings[0]!, /^Changes made by commands the agent ran stay: T3 restores files only for a thread with its own worktree, so only the agent's own edits are taken back/);
+      assert.match(warnings[1]!, /^edited\.txt stays as it is: the agent's change was edited since/);
+      assert.equal(readFileSync(notes, "utf8"), "alpha\nbeta\ngamma\n", "a preview changes nothing");
+
+      const result = (await context.request("_cognition.ai/revert/execute", { sessionId: "t-rev", userMessageId: "msg-2" })) as Record<string, unknown>;
       assert.equal(fake.rollbacks[0]?.restoreFiles, false);
+      assert.deepEqual(result.outcomes, [
+        { path: "notes.txt", status: "success" },
+        { path: "edited.txt", status: "skipped", reason: "the agent's change was edited since" },
+        { path: "new.txt", status: "success" },
+      ]);
+      assert.equal(readFileSync(notes, "utf8"), "alpha\nbeta\n");
+      assert.equal(existsSync(created), false);
+      assert.equal(readFileSync(edited, "utf8"), "x = 3\n");
     },
     { devin: true },
   );
 
-  // T3 refuses a file restore when other threads share the folder; the editor says how to go on.
+  // Unticking "Apply these reverts" leaves every file alone.
+  const untouched = new FakeT3();
+  revertableThread(untouched);
+  untouched.projection.thread = { id: "t-rev", worktreePath: null };
+  const files = agentEdits(untouched);
+  await withAgent(
+    untouched,
+    async (context) => {
+      await loadDevinThread(context, untouched);
+      const result = (await context.request("_cognition.ai/revert/execute", { sessionId: "t-rev", userMessageId: "msg-2", skipFileUndo: true })) as Record<string, unknown>;
+      assert.deepEqual(result.outcomes, []);
+      assert.equal(readFileSync(files.notes, "utf8"), "alpha\nbeta\ngamma\n");
+      assert.equal(existsSync(files.created), true);
+    },
+    { devin: true },
+  );
+});
+
+test("when T3 refuses a file restore the check didn't foresee, Devin's revert takes back the agent's edits", async () => {
   const shared = new FakeT3();
   revertableThread(shared);
+  const { notes, created } = agentEdits(shared);
   const api = shared.api() as unknown as Record<string, unknown>;
-  api.rollbackThread = async () => {
-    throw new Error("File restore requires an isolated worktree. This workspace may contain changes from another thread.");
+  const rollback = api.rollbackThread as (threadId: string, scopeId: string, checkpointId: string, restoreFiles: boolean) => Promise<string>;
+  api.rollbackThread = async (threadId: string, scopeId: string, checkpointId: string, restoreFiles: boolean) => {
+    if (restoreFiles) throw new Error("File restore requires an isolated worktree. This workspace may contain changes from another thread.");
+    return rollback(threadId, scopeId, checkpointId, restoreFiles);
   };
   shared.api = () => api as unknown as T3Api;
   await withAgent(
     shared,
     async (context) => {
       await loadDevinThread(context, shared);
-      await assert.rejects(context.request("_cognition.ai/revert/execute", { sessionId: "t-rev", userMessageId: "msg-2" }), /Untick "Apply these reverts"/);
+      const result = (await context.request("_cognition.ai/revert/execute", { sessionId: "t-rev", userMessageId: "msg-2" })) as { outcomes: Array<{ status: string }> };
+      assert.deepEqual(shared.rollbacks.map((entry) => entry.restoreFiles), [false]);
+      assert.deepEqual(result.outcomes.map((outcome) => outcome.status), ["success", "skipped", "success"]);
+      assert.equal(readFileSync(notes, "utf8"), "alpha\nbeta\n");
+      assert.equal(existsSync(created), false);
     },
     { devin: true },
   );
@@ -3464,4 +3534,179 @@ test("a replayed image-only message still carries Devin's id and time", async ()
     },
     { devin: true },
   );
+});
+
+function agentText(editor: Editor): string {
+  return editor.updates
+    .flatMap((update) => (update.sessionUpdate === "agent_message_chunk" && update.content.type === "text" ? [update.content.text] : []))
+    .join("");
+}
+
+test("/undo-edits takes back one turn's file edits at a time, newest first, without asking T3", async () => {
+  const fake = new FakeT3();
+  revertableThread(fake);
+  fake.projection.thread = { id: "t-rev", worktreePath: null };
+  const { notes, created } = agentEdits(fake);
+  await withAgent(fake, async (context, editor) => {
+    await loadDevinThread(context, fake);
+    const undo = async () => {
+      editor.updates.length = 0;
+      assert.deepEqual(await prompt(context, "t-rev", "/undo-edits"), { stopReason: "end_turn" });
+      return agentText(editor);
+    };
+    // Run 3 created new.txt; its failed edit changed nothing.
+    const first = await undo();
+    assert.match(first, /^Undid T3's file edits from the turn for \u201cask 3\u201d:\n- new\.txt: deleted \(T3 created it\)\n/);
+    assert.equal(existsSync(created), false);
+    assert.equal(readFileSync(notes, "utf8"), "alpha\nbeta\ngamma\n");
+
+    const second = await undo();
+    assert.match(second, /\u201cask 2\u201d:\n- notes\.txt: undone\n- edited\.txt: left as it is, because the agent's change was edited since\n/);
+    assert.equal(readFileSync(notes, "utf8"), "alpha\nbeta\n");
+
+    await undo();
+    assert.equal(readFileSync(notes, "utf8"), "alpha\n");
+    assert.match(await undo(), /^Nothing to undo/);
+    assert.deepEqual(fake.dispatched, [], "T3 never sees the command");
+    assert.equal(editor.menus[0]?.availableCommands[0]?.name, "undo-edits");
+  });
+});
+
+test("Devin's revert skips edits /undo-edits already took back, and leaves whole a file with an edit T3 kept no text of", async () => {
+  const fake = new FakeT3();
+  revertableThread(fake);
+  fake.projection.thread = { id: "t-rev", worktreePath: null };
+  const { notes, created, edited } = agentEdits(fake);
+  writeFileSync(edited, "x = 2\n");
+  await withAgent(
+    fake,
+    async (context) => {
+      await loadDevinThread(context, fake);
+      await prompt(context, "t-rev", "/undo-edits");
+      await prompt(context, "t-rev", "/undo-edits");
+      assert.equal(readFileSync(notes, "utf8"), "alpha\nbeta\n");
+      const result = (await context.request("_cognition.ai/revert/execute", { sessionId: "t-rev", userMessageId: "msg-1" })) as Record<string, unknown>;
+      assert.deepEqual(result.outcomes, [{ path: "notes.txt", status: "success" }]);
+      assert.equal(readFileSync(notes, "utf8"), "alpha\n");
+      assert.equal(existsSync(created), false);
+      assert.equal(readFileSync(edited, "utf8"), "x = 1\n");
+    },
+    { devin: true },
+  );
+
+  const partial = new FakeT3();
+  revertableThread(partial);
+  partial.projection.thread = { id: "t-rev", worktreePath: null };
+  const files = agentEdits(partial);
+  // T3 kept no text for run 2's edit of notes.txt.
+  partial.fullItems.set("e2", { type: "file_change", status: "completed", id: "e2", runId: "run-2", ordinal: 20, fileName: files.notes });
+  await withAgent(
+    partial,
+    async (context) => {
+      await loadDevinThread(context, partial);
+      const result = (await context.request("_cognition.ai/revert/execute", { sessionId: "t-rev", userMessageId: "msg-1" })) as { outcomes: Array<{ path: string; status: string }> };
+      assert.deepEqual(
+        result.outcomes.filter((outcome) => outcome.path === "notes.txt"),
+        [{ path: "notes.txt", status: "skipped", reason: "T3 didn't keep the text of an edit to it" }],
+      );
+      assert.equal(readFileSync(files.notes, "utf8"), "alpha\nbeta\ngamma\n");
+    },
+    { devin: true },
+  );
+});
+
+test("an edit /undo-edits had to leave is still reported, and still guards its file, when Devin reverts", async () => {
+  const fake = new FakeT3();
+  revertableThread(fake);
+  fake.projection.thread = { id: "t-rev", worktreePath: null };
+  const { notes } = agentEdits(fake);
+  // T3 kept no text for run 2's edit of notes.txt.
+  fake.fullItems.set("e2", { type: "file_change", status: "completed", id: "e2", runId: "run-2", ordinal: 20, fileName: notes });
+  await withAgent(
+    fake,
+    async (context, editor) => {
+      await loadDevinThread(context, fake);
+      await prompt(context, "t-rev", "/undo-edits");
+      editor.updates.length = 0;
+      await prompt(context, "t-rev", "/undo-edits");
+      assert.match(agentText(editor), /notes\.txt: left as it is, because T3 didn't keep the text/);
+      const result = (await context.request("_cognition.ai/revert/execute", { sessionId: "t-rev", userMessageId: "msg-1" })) as { outcomes: Array<{ path: string }> };
+      assert.deepEqual(
+        result.outcomes.filter((outcome) => outcome.path === "notes.txt"),
+        [{ path: "notes.txt", status: "skipped", reason: "T3 didn't keep the text of an edit to it" }],
+      );
+      assert.equal(readFileSync(notes, "utf8"), "alpha\nbeta\ngamma\n");
+    },
+    { devin: true },
+  );
+});
+
+test("after /undo-edits takes back only one file of a two-file edit, Devin's revert still undoes that file's earlier edits", async () => {
+  const fake = new FakeT3();
+  revertableThread(fake);
+  fake.projection.thread = { id: "t-rev", worktreePath: null };
+  const { notes, edited } = agentEdits(fake);
+  // Run 2's edits to notes.txt and edited.txt arrive as one item with a two-file diff.
+  const twoFiles =
+    "--- a/notes.txt\n+++ b/notes.txt\n@@ -1,2 +1,3 @@\n alpha\n beta\n+gamma\n" + "--- a/edited.txt\n+++ b/edited.txt\n@@ -1,1 +1,1 @@\n-x = 1\n+x = 2\n";
+  fake.fullItems.set("e2", { type: "file_change", status: "completed", id: "e2", runId: "run-2", ordinal: 20, fileName: notes, changes: [{ path: notes }, { path: edited }], diffStr: twoFiles });
+  fake.fullItems.set("e3", { type: "file_change", status: "completed", id: "e3", runId: "run-2", ordinal: 21, fileName: edited, oldStr: "x = 2", newStr: "x = 2" });
+  await withAgent(
+    fake,
+    async (context, editor) => {
+      await loadDevinThread(context, fake);
+      await prompt(context, "t-rev", "/undo-edits");
+      editor.updates.length = 0;
+      await prompt(context, "t-rev", "/undo-edits");
+      assert.match(agentText(editor), /- notes\.txt: undone\n- edited\.txt: left as it is/);
+      assert.equal(readFileSync(notes, "utf8"), "alpha\nbeta\n");
+      const result = (await context.request("_cognition.ai/revert/execute", { sessionId: "t-rev", userMessageId: "msg-1" })) as { outcomes: Array<{ path: string; status: string }> };
+      assert.deepEqual(
+        result.outcomes.map((outcome) => [outcome.path, outcome.status]),
+        [["notes.txt", "success"], ["edited.txt", "skipped"]],
+      );
+      assert.equal(readFileSync(notes, "utf8"), "alpha\n");
+    },
+    { devin: true },
+  );
+});
+
+test("a file a T3 edit names but kept no text for is left whole on Devin's revert", async () => {
+  const fake = new FakeT3();
+  revertableThread(fake);
+  fake.projection.thread = { id: "t-rev", worktreePath: null };
+  const { notes, edited } = agentEdits(fake);
+  writeFileSync(edited, "x = 2\n");
+  // Run 2's edit names both files, but its diff covers only notes.txt.
+  fake.fullItems.set("e2", {
+    type: "file_change", status: "completed", id: "e2", runId: "run-2", ordinal: 20, fileName: notes,
+    changes: [{ path: notes }, { path: edited }],
+    diffStr: "--- a/notes.txt\n+++ b/notes.txt\n@@ -1,2 +1,3 @@\n alpha\n beta\n+gamma\n",
+  });
+  await withAgent(
+    fake,
+    async (context) => {
+      await loadDevinThread(context, fake);
+      const result = (await context.request("_cognition.ai/revert/execute", { sessionId: "t-rev", userMessageId: "msg-1" })) as { outcomes: Array<{ path: string; status: string }> };
+      assert.deepEqual(
+        result.outcomes.filter((outcome) => outcome.path === "edited.txt").map((outcome) => outcome.status),
+        ["skipped"],
+      );
+      assert.equal(readFileSync(edited, "utf8"), "x = 2\n");
+    },
+    { devin: true },
+  );
+});
+
+test("/undo-edits waits for T3 to finish its run", async () => {
+  const fake = new FakeT3();
+  revertableThread(fake);
+  const { notes } = agentEdits(fake);
+  fake.runs.push({ id: "run-4", ordinal: 4, userMessageId: "msg-4", status: "running" });
+  await withAgent(fake, async (context, editor) => {
+    await loadDevinThread(context, fake);
+    await prompt(context, "t-rev", "/undo-edits");
+    assert.match(agentText(editor), /still working/);
+    assert.equal(readFileSync(notes, "utf8"), "alpha\nbeta\ngamma\n");
+  });
 });
