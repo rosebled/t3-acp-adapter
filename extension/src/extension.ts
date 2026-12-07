@@ -7,6 +7,7 @@ import { promises as fs, watch as watchDirectory, type FSWatcher } from "node:fs
 import * as path from "node:path";
 import * as vscode from "vscode";
 
+import { recordRejected } from "../../src/t3/rejected.js";
 import { reviewFolder, type ReviewEntry } from "../../src/t3/review.js";
 import {
   changedLines,
@@ -578,6 +579,7 @@ export function activate(context: vscode.ExtensionContext): void {
         return false;
       }
       await model.removeEntries([item.file]);
+      await tellT3(entry, undefined);
       return true;
     }
     if (document === undefined) {
@@ -588,6 +590,8 @@ export function activate(context: vscode.ExtensionContext): void {
       if (!quiet) void vscode.window.showWarningMessage(`T3 Edit Review: ${displayPath(entry.path)} changed meanwhile; try again.`);
       return false;
     }
+    const lines = changedLines(entry, document.getText(), state.start, state.end);
+    const line = "removedAt" in lines ? lines.removedAt : lines.startLine;
     const edit = new vscode.WorkspaceEdit();
     edit.replace(uri, new vscode.Range(document.positionAt(state.start), document.positionAt(state.end)), state.replacement);
     const applied = await vscode.workspace.applyEdit(edit);
@@ -608,6 +612,7 @@ export function activate(context: vscode.ExtensionContext): void {
       return false;
     }
     await model.removeEntries([item.file]);
+    await tellT3(entry, line);
     return true;
   }
 
@@ -643,6 +648,24 @@ export function activate(context: vscode.ExtensionContext): void {
       return shown !== undefined && shown.state.kind === "stale";
     });
     await model.removeEntries(stale.map((item) => item.file));
+  }
+
+  /** Leaves a note for the adapter, which tells T3 about the rejection with the thread's next message. */
+  async function tellT3(entry: ReviewEntry, line: number | undefined): Promise<void> {
+    try {
+      await recordRejected([
+        {
+          threadId: entry.threadId,
+          path: entry.path,
+          oldText: entry.oldText,
+          newText: entry.newText,
+          source: "reject",
+          ...(line !== undefined ? { line } : {}),
+        },
+      ]);
+    } catch (error) {
+      model.logLine(`can't record the rejection for T3: ${messageOf(error)}`);
+    }
   }
 
   /** Disk text as the editor holds it: no byte order mark, one kind of line ending. */

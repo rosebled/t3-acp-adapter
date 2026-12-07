@@ -11,7 +11,8 @@ import { promises as fs } from "node:fs";
 import type { FileEdit } from "./map.js";
 
 export type UndoOutcome =
-  | { readonly path: string; readonly status: "success" }
+  /** `changed` is false when the file already had the text being put back (nothing was written). */
+  | { readonly path: string; readonly status: "success"; readonly changed?: boolean }
   | { readonly path: string; readonly status: "skipped"; readonly reason: string }
   | { readonly path: string; readonly status: "failed"; readonly error: string };
 
@@ -147,7 +148,7 @@ export async function undoEdits(edits: ReadonlyArray<FileEdit>, options: { dryRu
         continue;
       }
     }
-    outcomes.push({ path, status: "success" });
+    outcomes.push({ path, status: "success", changed: text !== original });
   }
   return outcomes;
 }

@@ -99,7 +99,7 @@ cd extension && npm install && npm run build && npm run package
 /Applications/Devin.app/Contents/Resources/app/bin/devin-desktop --install-extension t3-edit-review.vsix
 ```
 
-Then run **Developer: Reload Window**. From then on, each edit T3 finishes in a Devin session shows in the file with its changed lines highlighted and **Keep** / **Reject** above it (**Delete** for a file T3 created). The Explorer's **T3 Changes** list has every pending edit, with Keep All / Reject All, and the status bar counts them. Reject puts back only the lines T3 changed and saves the file; if you've changed those lines since, it leaves them and says why. Like `/undo-edits`, Keep and Reject don't tell T3, so mention a rejected change if you keep working in that thread. Edits taken back with Revert or `/undo-edits` drop out of the list.
+Then run **Developer: Reload Window**. From then on, each edit T3 finishes in a Devin session shows in the file with its changed lines highlighted and **Keep** / **Reject** above it (**Delete** for a file T3 created). The Explorer's **T3 Changes** list has every pending edit, with Keep All / Reject All, and the status bar counts them. Reject puts back only the lines T3 changed and saves the file; if you've changed those lines since, it leaves them and says why. T3 hears about a rejected change with your next message in that thread: the adapter attaches it as a review comment (the file, the line and the agent's diff), so the agent doesn't build on code that's gone. Edits taken back with Revert or `/undo-edits` drop out of the list.
 
 ## Options
 
@@ -127,7 +127,7 @@ Images pasted or @-mentioned in the editor go to T3 as message attachments (PNG,
 
 The editor's `/` menu lists what T3's composer offers for the session's model in that project: the provider's slash commands (such as `/compact`) and the skills you can invoke. It follows the model menu when you switch providers. Commands go to T3 as typed; a skill picked from the menu is sent as T3's `$skill` mention.
 
-The menu also has the adapter's own `/undo-edits`, which T3 never sees: it takes back the file edits of T3's last turn that made any, only the lines the agent changed, and says in the chat what it undid. Run it again to undo the turn before. Like Revert's fallback, it leaves changes made by commands, and files edited since, as they are.
+The menu also has the adapter's own `/undo-edits`, which T3 never sees: it takes back the file edits of T3's last turn that made any, only the lines the agent changed, and says in the chat what it undid. Run it again to undo the turn before. Your next message tells T3 which edits it undid, the same way as Reject. Like Revert's fallback, it leaves changes made by commands, and files edited since, as they are.
 
 Subagents and delegated tasks show as ACP subagents in editors that support them (Zed and Lathe): a card in the parent thread that opens the subagent's own T3 thread, streaming live, with its approval prompts and a Stop button for Claude subagents and T3 delegated tasks. Reopening a thread replays its subagents too. A finished subagent's thread stops being watched until it runs again. Editors without subagent support, and tasks running on another machine, get a plain card with the task's result.
 

@@ -216,7 +216,7 @@ export class T3Client {
   async dispatchMessage(
     threadId: string,
     text: string,
-    options: { messageId: string; queue: boolean; images?: ReadonlyArray<ImageUpload> },
+    options: { messageId: string; queue: boolean; images?: ReadonlyArray<ImageUpload>; context?: unknown },
   ): Promise<void> {
     let attachments: unknown[] = [];
     if (options.images !== undefined && options.images.length > 0) {
@@ -236,6 +236,7 @@ export class T3Client {
       threadId,
       messageId: options.messageId,
       text,
+      ...(options.context !== undefined ? { context: options.context } : {}),
       attachments,
       createdBy: "user",
       creationSource: "web",

@@ -9,10 +9,14 @@ import * as acp from "@agentclientprotocol/sdk";
 import { T3AcpAgent, type T3Api } from "../src/agent.js";
 import type { T3ProviderCatalog } from "../src/t3/commands.js";
 import type { ImageUpload } from "../src/t3/map.js";
+import { claimRejected, recordRejected } from "../src/t3/rejected.js";
 import { offerEdits, reviewFolder } from "../src/t3/review.js";
 import type { RpcStream } from "../src/t3/socket.js";
 
 const THREAD = "thread-1";
+
+// Keeps the adapter's review and rejected-edit folders out of the real config folder.
+process.env.XDG_CONFIG_HOME = mkdtempSync(path.join(os.tmpdir(), "t3-acp-agent-config-"));
 
 interface Subscription {
   readonly threadId: string;
@@ -29,7 +33,7 @@ class FakeT3 {
   readonly images = new Map<string, string>();
   readonly imageFetches: string[] = [];
   imageGate: Promise<void> = Promise.resolve();
-  readonly dispatched: Array<{ messageId: string; queue: boolean; text: string; images?: ReadonlyArray<ImageUpload> }> = [];
+  readonly dispatched: Array<{ messageId: string; queue: boolean; text: string; images?: ReadonlyArray<ImageUpload>; context?: unknown }> = [];
   readonly responses: Array<{ requestId: string; decision: string }> = [];
   readonly questionAnswers: Array<{ requestId: string; answers: Record<string, string | string[]> }> = [];
   readonly cancelledQueued: string[] = [];
@@ -159,7 +163,15 @@ class FakeT3 {
           },
         };
       },
-      dispatchMessage: async (_threadId: string, text: string, options: { messageId: string; queue: boolean; images?: ReadonlyArray<ImageUpload> }) => {
+      dispatchMessage: async (
+        _threadId: string,
+        text: string,
+        options: { messageId: string; queue: boolean; images?: ReadonlyArray<ImageUpload>; context?: unknown },
+      ) => {
+        if ((this as { failNextDispatch?: boolean }).failNextDispatch === true) {
+          (this as { failNextDispatch?: boolean }).failNextDispatch = false;
+          throw new Error("dispatch boom");
+        }
         this.dispatched.push({ ...options, text });
         queueMicrotask(() => this.onDispatch(options.messageId, options.queue));
       },
@@ -967,6 +979,8 @@ test("a failed dispatch marks the waiting card failed before the prompt reports 
   const app = acp.client({ name: "test-editor" });
   app.onNotification(acp.methods.client.session.update, (context) => {
     const update = context.params.update as { sessionUpdate: string; status?: string };
+    // The command menu arrives whenever T3's catalog does; only the card's order matters here.
+    if (update.sessionUpdate === "available_commands_update") return;
     order.push(`${update.sessionUpdate}:${update.status ?? ""}`);
   });
   try {
@@ -982,6 +996,22 @@ test("a failed dispatch marks the waiting card failed before the prompt reports 
     agent.close();
   }
   assert.deepEqual(order, ["tool_call:pending", "tool_call_update:failed", "error"]);
+});
+
+test("a message that couldn't be sent leaves its rejected-edit notes for the next one", async () => {
+  const fake = new FakeT3();
+  await (await claimRejected(THREAD)).commit();
+  await recordRejected([{ threadId: THREAD, path: path.join(fake.workspace, "a.txt"), oldText: "two", newText: "TWO", source: "reject", line: 1 }]);
+  await withAgent(fake, async (context) => {
+    const sessionId = await newSession(context, fake);
+    const api = fake as unknown as { failNextDispatch?: boolean };
+    api.failNextDispatch = true;
+    await assert.rejects(prompt(context, sessionId, "first"), /dispatch boom/);
+    fake.onDispatch = (id) => fake.emit({ type: "run.created", payload: { id: `run-${id}`, userMessageId: id, status: "completed" } });
+    await prompt(context, sessionId, "second");
+    const sent = fake.dispatched.at(-1)?.context as { records: Array<Record<string, unknown>> } | undefined;
+    assert.equal(sent?.records[0]?.filePath, "a.txt");
+  });
 });
 
 test("a run that starts while a finished prompt still fetches output does not write into its waiting card", async () => {
@@ -3570,6 +3600,30 @@ test("/undo-edits takes back one turn's file edits at a time, newest first, with
     assert.match(await undo(), /^Nothing to undo/);
     assert.deepEqual(fake.dispatched, [], "T3 never sees the command");
     assert.equal(editor.menus[0]?.availableCommands[0]?.name, "undo-edits");
+  });
+});
+
+test("the next message tells T3 which edits /undo-edits took back, once", async () => {
+  const fake = new FakeT3();
+  revertableThread(fake);
+  fake.projection.thread = { id: "t-rev", worktreePath: null };
+  agentEdits(fake);
+  // Earlier tests leave notes for this thread id behind.
+  await (await claimRejected("t-rev")).commit();
+  await withAgent(fake, async (context) => {
+    await loadDevinThread(context, fake);
+    await prompt(context, "t-rev", "/undo-edits");
+    fake.onDispatch = (id) => fake.emit({ type: "run.created", payload: { id: `run-${id}`, userMessageId: id, status: "completed" } });
+    await prompt(context, "t-rev", "go on");
+    const sent = fake.dispatched.at(-1)?.context as { version: number; records: Array<Record<string, unknown>> } | undefined;
+    assert.equal(sent?.version, 1);
+    assert.equal(sent?.records.length, 1);
+    assert.equal(sent?.records[0]?.kind, "review-comment");
+    assert.equal(sent?.records[0]?.filePath, "new.txt");
+    assert.equal(sent?.records[0]?.rangeLabel, "whole file");
+    assert.match(String(sent?.records[0]?.text), /undid this file you created/);
+    await prompt(context, "t-rev", "and again");
+    assert.equal(fake.dispatched.at(-1)?.context, undefined, "each note goes to T3 once");
   });
 });
 

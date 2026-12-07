@@ -54,6 +54,7 @@ import {
 import type { RpcStream } from "./t3/socket.js";
 import { filesChangedAfter, restoreOverlap, revertSteps, type RevertFile, type RevertStep } from "./t3/revert.js";
 import { offerEdits, withdrawEdits } from "./t3/review.js";
+import { claimRejected, recordRejected, rejectedContext, type ClaimedRejected } from "./t3/rejected.js";
 import { undoEdits, type UndoOutcome } from "./t3/undo.js";
 
 type RunOutcome = "completed" | "failed" | "cancelled";
@@ -101,6 +102,8 @@ interface TurnView {
   readonly mirrored: boolean;
   runId: string | undefined;
   runStatus: string | undefined;
+  /** T3 ran this prompt's run (it got past waiting in the queue). */
+  started: boolean;
   dispatched: boolean;
   cancelRequested: boolean;
   cancelFallback: NodeJS.Timeout | undefined;
@@ -302,6 +305,7 @@ function createTurnView(messageId: string, mirrored = false): TurnView {
     mirrored,
     runId: undefined,
     runStatus: undefined,
+    started: false,
     dispatched: false,
     cancelRequested: false,
     cancelFallback: undefined,
@@ -1568,9 +1572,18 @@ export class T3AcpAgent {
     session.ownMessageIds.add(active.messageId);
     if (session.connectionLost) this.armLostTimer(session);
 
+    let rejected: ClaimedRejected | undefined;
+    let dispatchedQueued: boolean | undefined;
     try {
       const threadId = await Promise.race([this.ensureThread(session), active.outcomePromise.then(() => undefined)]);
       if (threadId !== undefined) await Promise.race([this.waitForSnapshot(session, 10_000), active.outcomePromise]);
+      // Edits the user took back outside T3 since the last message go along with this one.
+      if (threadId !== undefined) {
+        rejected = await claimRejected(threadId).catch((error: unknown) => {
+          warn(`can't read the rejected edits to tell T3 about: ${describeError(error)}`);
+          return undefined;
+        });
+      }
       if (active.cancelRequested && active.outcome === undefined) {
         this.finish(session, active, "cancelled");
       }
@@ -1584,8 +1597,17 @@ export class T3AcpAgent {
         }
         // Set before awaiting, so a cancel during the dispatch call arms the stop fallback.
         active.dispatched = true;
-        await this.client.dispatchMessage(threadOf(session), text, { messageId: active.messageId, queue, images });
-        debug(`dispatched ${active.messageId} (${queue ? "queued" : "starting"})`);
+        const context = rejectedContext(rejected?.notes ?? [], (filePath) => this.shownPath(session, filePath));
+        await this.client.dispatchMessage(threadOf(session), text, {
+          messageId: active.messageId,
+          queue,
+          images,
+          ...(context !== undefined ? { context } : {}),
+        });
+        dispatchedQueued = queue;
+        // A queued message can still be cancelled before T3 runs it; its notes wait until it starts.
+        if (!queue) await rejected?.commit();
+        debug(`dispatched ${active.messageId} (${queue ? "queued" : "starting"})${context !== undefined ? ` with ${context.records.length} rejected edits` : ""}`);
       }
       const outcome = await active.outcomePromise;
       while (active.fetches.size > 0) await Promise.allSettled([...active.fetches]);
@@ -1610,6 +1632,14 @@ export class T3AcpAgent {
       if (active.cancelFallback !== undefined) clearTimeout(active.cancelFallback);
       if (session.lostTimer !== undefined) clearTimeout(session.lostTimer);
       session.lostTimer = undefined;
+      // Notes reached the agent once its run started; otherwise they go with the next message. Settled
+      // before the session takes another prompt, so that one finds the notes put back.
+      if (rejected !== undefined) {
+        const reached = dispatchedQueued === false || (dispatchedQueued === true && active.started);
+        await (reached ? rejected.commit() : rejected.release()).catch((error: unknown) =>
+          warn(`can't settle the rejected edits sent to T3: ${describeError(error)}`),
+        );
+      }
       session.active = undefined;
     }
   }
@@ -1661,6 +1691,16 @@ export class T3AcpAgent {
       // Only edits actually taken back count as undone: a later revert still reports, and stops at, the rest.
       const undone = new Set(outcomes.filter((outcome) => outcome.status === "success").map((outcome) => outcome.path));
       for (const { key, path: filePath } of found.keys) if (undone.has(filePath)) session.undoneEdits.add(key);
+      // T3 still thinks these edits are there; tell it with the next message. A file that already had
+      // the earlier text (say, rejected in the editor first) was told about then, or never changed.
+      const changed = new Set(
+        outcomes.filter((outcome) => outcome.status === "success" && outcome.changed !== false).map((outcome) => outcome.path),
+      );
+      await recordRejected(
+        found.edits
+          .filter((edit) => changed.has(edit.path))
+          .map((edit) => ({ threadId, path: edit.path, oldText: edit.oldText, newText: edit.newText, source: "undo-edits" as const })),
+      ).catch((error: unknown) => warn(`can't record the undone edits for T3: ${describeError(error)}`));
       if (outcomes.length === 0 && found.unknown.length === 0) {
         return say("Couldn't undo T3's file edits from that turn: T3 didn't record which files they were in. Run /undo-edits again to undo the turn before.");
       }
@@ -2130,6 +2170,7 @@ export class T3AcpAgent {
     active.runId = runId;
     session.ownRunIds.add(runId);
     if (typeof status === "string") active.runStatus = status;
+    if (typeof status === "string" && status !== "queued" && status !== "cancelled") active.started = true;
     const outcome = terminalOutcome(status);
     if (typeof status === "string" && status !== "queued" && outcome === undefined) {
       this.closeQueuedCard(session, active, "started");

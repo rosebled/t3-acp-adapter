@@ -29,8 +29,8 @@ test("undoing edits puts back each change, newest first, and deletes files the a
     { files: disk },
   );
   assert.deepEqual(outcomes, [
-    { path: "/a.txt", status: "success" },
-    { path: "/new.txt", status: "success" },
+    { path: "/a.txt", status: "success", changed: true },
+    { path: "/new.txt", status: "success", changed: true },
   ]);
   assert.equal(disk.files.get("/a.txt"), "alpha\n");
   assert.equal(disk.files.has("/new.txt"), false);
@@ -44,7 +44,7 @@ test("a file whose change was edited since is left whole, while other files are 
   );
   assert.equal(outcomes[0]?.status, "skipped");
   assert.match((outcomes[0] as { reason: string }).reason, /edited since/);
-  assert.deepEqual(outcomes[1], { path: "/b.txt", status: "success" });
+  assert.deepEqual(outcomes[1], { path: "/b.txt", status: "success", changed: true });
   assert.equal(disk.files.get("/a.txt"), "one\nTWO by hand\nthree\n");
   assert.equal(disk.files.get("/b.txt"), "x = 1\n");
 });
@@ -90,7 +90,7 @@ test("undo keeps Windows line endings and a snippet may sit mid-line", async () 
 test("a dry run reports what undo would do without writing", async () => {
   const disk = memoryFiles({ "/a.txt": "alpha\nbeta\n" });
   const outcomes = await undoEdits([lines("/a.txt", "alpha", "alpha\nbeta")], { files: disk, dryRun: true });
-  assert.deepEqual(outcomes, [{ path: "/a.txt", status: "success" }]);
+  assert.deepEqual(outcomes, [{ path: "/a.txt", status: "success", changed: true }]);
   assert.equal(disk.files.get("/a.txt"), "alpha\nbeta\n");
 });
 
@@ -104,4 +104,10 @@ test("undoing lines the agent only added takes their line endings with them", as
   assert.equal(disk.files.get("/a.txt"), "alpha\nbeta\n");
   assert.equal(disk.files.get("/empty.txt"), "");
   assert.equal(disk.files.get("/tail.txt"), "x");
+});
+
+test("a file that already has the earlier text counts as undone, but unchanged", async () => {
+  const disk = memoryFiles({});
+  // The agent created gone.txt, and it was deleted before the undo (say, rejected in the editor).
+  assert.deepEqual(await undoEdits([lines("/gone.txt", null, "hi")], { files: disk }), [{ path: "/gone.txt", status: "success", changed: false }]);
 });
