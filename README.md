@@ -81,7 +81,7 @@ Devin only starts registered agents that are enabled. Add this to its user setti
 
 Then run **Devin: Reload ACP Connections** from the command palette, open the agent panel, and pick **T3 Code** in the agent chip under the prompt box. Run **Devin: Reload ACP Connections** again after each `npm run build`.
 
-Devin doesn't support ACP subagents, so subagents show as plain cards with their prompt and result.
+T3 subagents and delegated tasks show as Devin's own subagent blocks in the chat: the subagent's messages, tool cards and approvals stream inside the block, and its **Stop** button stops the T3 task. Renaming a session from Devin's session list renames its T3 thread.
 
 In Devin, a message's toolbar also has **Revert** and **Fork**:
 

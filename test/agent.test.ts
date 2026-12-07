@@ -1685,6 +1685,22 @@ test("renaming a session in the editor renames its T3 thread, and T3's echo isn'
   });
 });
 
+test("Devin's own Rename request renames the T3 thread the same way", async () => {
+  const fake = new FakeT3();
+  await withAgent(
+    fake,
+    async (context) => {
+      const sessionId = await newSession(context, fake);
+      await startThread(context, fake, sessionId);
+      const rename = (method: string, params: unknown) => (context.request as unknown as (method: string, params: unknown) => Promise<unknown>)(method, params);
+      await rename("_cognition.ai/session/rename", { sessionId, title: " Devin   name " });
+      assert.deepEqual(fake.threadCommands, [{ type: "title", threadId: THREAD, title: "Devin name" }]);
+      await assert.rejects(rename("_cognition.ai/session/rename", { sessionId }), (error: { code?: number }) => error.code === -32602);
+    },
+    { devin: true },
+  );
+});
+
 test("a session renamed before its first prompt creates its T3 thread with that name, kept from T3's titling", async () => {
   const fake = new FakeT3();
   await withAgent(fake, async (context) => {
@@ -3398,6 +3414,7 @@ test("revert is offered only to editors that send Devin's revert flag", async ()
       const response = await context.request(acp.methods.agent.initialize, { protocolVersion: 1, clientCapabilities: { _meta: { "cognition.ai/revert": true } } });
       assert.equal(response.agentCapabilities?._meta?.["cognition.ai/revert"], true);
       assert.equal(response.agentCapabilities?._meta?.["cognition.ai/revertHistoryRewound"], true);
+      assert.equal(response.agentCapabilities?._meta?.["cognition.ai/sessionRename"], true);
       assert.equal(response.agentCapabilities?._meta?.["cognition.ai/subagentControl"], undefined, "no Stop button without Devin's subagent blocks");
       const both = await context.request(acp.methods.agent.initialize, {
         protocolVersion: 1,

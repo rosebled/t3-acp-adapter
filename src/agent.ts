@@ -139,7 +139,7 @@ const SET_TITLE_METHOD = "session/set_title" satisfies typeof acpUnstable.AGENT_
 /** The stable SDK doesn't know session/set_title yet, so its params are checked here. */
 function parseSetTitle(params: unknown): acpUnstable.SetSessionTitleRequest {
   if (!isObject(params) || typeof params.sessionId !== "string" || typeof params.title !== "string") {
-    throw new acp.RequestError(-32602, "session/set_title needs a sessionId and a title.");
+    throw new acp.RequestError(-32602, "Renaming a session needs a sessionId and a title.");
   }
   return { sessionId: params.sessionId, title: params.title };
 }
@@ -169,6 +169,8 @@ const DEVIN_SUBAGENT_STARTED = "cognition.ai/subagent_started";
 const DEVIN_SUBAGENT_COMPLETED = "cognition.ai/subagent_completed";
 const DEVIN_SUBAGENT_CONTEXT = "cognition.ai/subagent_context";
 const DEVIN_SUBAGENT_CANCEL = "_cognition.ai/subagent/cancel";
+/** Devin's own rename request (same params as session/set_title), sent once the agent advertises `cognition.ai/sessionRename`. */
+const DEVIN_RENAME = "_cognition.ai/session/rename";
 /** Updates that describe a whole session; inside a Devin subagent block they'd land on the parent's session. */
 const SESSION_LEVEL_UPDATES = new Set<string>([
   "available_commands_update",
@@ -795,6 +797,7 @@ export class T3AcpAgent {
     app.onRequest(DEVIN_REVERT.execute, { parse: parseRevertTarget }, (context) => this.executeRevert(context.params));
     app.onRequest(DEVIN_REVERT.forkFromStep, { parse: parseRevertTarget }, (context) => this.forkFromStep(context.params));
     app.onRequest(DEVIN_SUBAGENT_CANCEL, { parse: parseSubagentCancel }, (context) => this.cancelInlineSubagent(context.params));
+    app.onRequest(DEVIN_RENAME, { parse: parseSetTitle }, (context) => this.setTitle(context.params));
     return app;
   }
 
@@ -809,6 +812,8 @@ export class T3AcpAgent {
       ...(this.devinRevert ? { "cognition.ai/revert": true, "cognition.ai/revertByUserMessageId": true, "cognition.ai/revertHistoryRewound": true } : {}),
       // Shows the Stop button on subagent blocks.
       ...(this.devinSubagents ? { "cognition.ai/subagentControl": true } : {}),
+      // Shows Rename in Devin's session menu.
+      ...(this.devinClient ? { "cognition.ai/sessionRename": true } : {}),
     };
     return {
       protocolVersion: 1,
