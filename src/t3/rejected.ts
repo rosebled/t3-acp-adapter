@@ -1,6 +1,6 @@
 /**
- * Tells T3 which of its file edits the user took back outside T3 (Reject in the Edit Review
- * extension, or /undo-edits), so the agent doesn't build on code that is gone. Each taken-back edit
+ * Tells T3 which of its file edits the user took back outside T3 (Reject in the T3 Code for
+ * Devin extension, or /undo-edits), so the agent doesn't build on code that is gone. Each taken-back edit
  * is a small JSON note in a shared folder; the adapter attaches a thread's notes to the user's next
  * message as T3 `review-comment` context records, which T3 hands the agent with that message, and
  * then deletes them.

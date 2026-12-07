@@ -1,7 +1,7 @@
 {
-  "name": "t3-edit-review",
-  "displayName": "T3 Code Edit Review",
-  "description": "Keep or reject the file edits T3 Code makes through t3-acp-adapter",
+  "name": "t3-code-devin",
+  "displayName": "T3 Code for Devin",
+  "description": "Keep or reject T3 Code's edits and see t3-acp-adapter's warnings in Devin Desktop",
   "version": "0.1.0",
   "publisher": "rosebled",
   "author": "rosebled",
@@ -23,7 +23,7 @@
   "scripts": {
     "build": "esbuild src/extension.ts --bundle --outfile=dist/extension.js --format=cjs --platform=node --target=node20 --external:vscode",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "package": "npx -y @vscode/vsce@3.6.0 package --no-dependencies -o t3-edit-review.vsix"
+    "package": "npx -y @vscode/vsce@3.6.0 package --no-dependencies -o t3-code-devin.vsix"
   },
   "devDependencies": {
     "@types/node": "26.6.11",
@@ -45,31 +45,31 @@
       {
         "command": "t3EditReview.keep",
         "title": "Keep",
-        "category": "T3 Edit Review",
+        "category": "T3",
         "icon": "$(check)"
       },
       {
         "command": "t3EditReview.reject",
         "title": "Reject",
-        "category": "T3 Edit Review",
+        "category": "T3",
         "icon": "$(discard)"
       },
       {
         "command": "t3EditReview.dismiss",
         "title": "Dismiss",
-        "category": "T3 Edit Review",
+        "category": "T3",
         "icon": "$(close)"
       },
       {
         "command": "t3EditReview.keepAll",
         "title": "Keep All",
-        "category": "T3 Edit Review",
+        "category": "T3",
         "icon": "$(check-all)"
       },
       {
         "command": "t3EditReview.rejectAll",
         "title": "Reject All",
-        "category": "T3 Edit Review",
+        "category": "T3",
         "icon": "$(discard)"
       }
     ],

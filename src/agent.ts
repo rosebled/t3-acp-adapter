@@ -2358,7 +2358,7 @@ export class T3AcpAgent {
     view.fetches.add(fetch);
   }
 
-  /** Offers a finished edit to the T3 Code Edit Review extension in Devin, when it is installed. */
+  /** Offers a finished edit to the T3 Code for Devin extension in Devin, when it is installed. */
   private offerForReview(session: SessionState, item: T3TurnItem): void {
     if (!this.devinClient || typeof item.id !== "string" || session.offeredEdits.has(item.id)) return;
     const edits = fileEdits(item, session.folder);

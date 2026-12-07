@@ -1,5 +1,5 @@
 /**
- * Hands T3's file edits to the T3 Code Edit Review extension, which shows Keep / Reject on each one
+ * Hands T3's file edits to the T3 Code for Devin extension, which shows Keep / Reject on each one
  * in Devin Desktop (or any VS Code-based editor). Each edit is a small JSON file in a shared folder:
  * the adapter only adds and withdraws files, the extension deletes one when the user keeps or
  * rejects that edit. Nothing is written unless the extension created the folder, so editors without

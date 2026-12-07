@@ -1,5 +1,5 @@
 /**
- * T3 Code Edit Review: shows the file edits t3-acp-adapter hands over as JSON entries, with Keep /
+ * T3 Code for Devin: shows the file edits t3-acp-adapter hands over as JSON entries, with Keep /
  * Reject on each, in Devin Desktop or any VS Code-based editor.
  */
 
@@ -571,7 +571,7 @@ function isObject(value: unknown): value is Record<string, unknown> {
 }
 
 export function activate(context: vscode.ExtensionContext): void {
-  const log = vscode.window.createOutputChannel("T3 Edit Review");
+  const log = vscode.window.createOutputChannel("T3 Code for Devin");
   context.subscriptions.push(log);
 
   const notices = new HealthNotices(log);
@@ -712,7 +712,7 @@ export function activate(context: vscode.ExtensionContext): void {
       return true;
     }
     if (state.kind === "stale") {
-      if (!quiet) void vscode.window.showWarningMessage(`T3 Edit Review: can't reject ${displayPath(entry.path)}: ${state.reason}.`);
+      if (!quiet) void vscode.window.showWarningMessage(`T3: can't reject ${displayPath(entry.path)}: ${state.reason}.`);
       return false;
     }
     if (state.kind === "created") {
@@ -721,7 +721,7 @@ export function activate(context: vscode.ExtensionContext): void {
       const applied = await vscode.workspace.applyEdit(edit);
       if (!applied) {
         model.logLine(`can't delete the file T3 created: ${entry.path}`);
-        if (!quiet) void vscode.window.showWarningMessage(`T3 Edit Review: can't delete ${displayPath(entry.path)}.`);
+        if (!quiet) void vscode.window.showWarningMessage(`T3: can't delete ${displayPath(entry.path)}.`);
         return false;
       }
       await model.removeEntries([item.file]);
@@ -733,7 +733,7 @@ export function activate(context: vscode.ExtensionContext): void {
     }
     // The positions came from the text read above; if the document changed since, they no longer fit.
     if (version !== undefined && document.version !== version) {
-      if (!quiet) void vscode.window.showWarningMessage(`T3 Edit Review: ${displayPath(entry.path)} changed meanwhile; try again.`);
+      if (!quiet) void vscode.window.showWarningMessage(`T3: ${displayPath(entry.path)} changed meanwhile; try again.`);
       return false;
     }
     const lines = changedLines(entry, document.getText(), state.start, state.end);
@@ -743,7 +743,7 @@ export function activate(context: vscode.ExtensionContext): void {
     const applied = await vscode.workspace.applyEdit(edit);
     if (!applied) {
       model.logLine(`can't apply the rejection edits to ${entry.path}`);
-      if (!quiet) void vscode.window.showWarningMessage(`T3 Edit Review: can't change ${displayPath(entry.path)}.`);
+      if (!quiet) void vscode.window.showWarningMessage(`T3: can't change ${displayPath(entry.path)}.`);
       return false;
     }
     let saved = false;
@@ -754,7 +754,7 @@ export function activate(context: vscode.ExtensionContext): void {
     }
     if (!saved) {
       // The change is undone in the editor only; the entry stays until the file is saved.
-      if (!quiet) void vscode.window.showWarningMessage(`T3 Edit Review: rejected in the editor, but ${displayPath(entry.path)} couldn't be saved.`);
+      if (!quiet) void vscode.window.showWarningMessage(`T3: rejected in the editor, but ${displayPath(entry.path)} couldn't be saved.`);
       return false;
     }
     await model.removeEntries([item.file]);
@@ -775,7 +775,7 @@ export function activate(context: vscode.ExtensionContext): void {
       }
     }
     if (failed > 0) {
-      void vscode.window.showWarningMessage(`T3 Edit Review: ${failed} change${failed === 1 ? "" : "s"} couldn't be rejected, so ${failed === 1 ? "it was" : "they were"} left as is.`);
+      void vscode.window.showWarningMessage(`T3: ${failed} change${failed === 1 ? "" : "s"} couldn't be rejected, so ${failed === 1 ? "it was" : "they were"} left as is.`);
     }
   }
 
@@ -833,7 +833,7 @@ export function activate(context: vscode.ExtensionContext): void {
     try {
       document = await vscode.workspace.openTextDocument(vscode.Uri.file(item.entry.path));
     } catch {
-      void vscode.window.showWarningMessage(`T3 Edit Review: ${displayPath(item.entry.path)} can't be opened.`);
+      void vscode.window.showWarningMessage(`T3: ${displayPath(item.entry.path)} can't be opened.`);
       return;
     }
     const editor = await vscode.window.showTextDocument(document, { preview: true });
@@ -854,7 +854,7 @@ export function activate(context: vscode.ExtensionContext): void {
           await run(arg);
         } catch (error) {
           model.logLine(`${name} failed: ${messageOf(error)}`);
-          void vscode.window.showErrorMessage(`T3 Edit Review: ${messageOf(error)}`);
+          void vscode.window.showErrorMessage(`T3: ${messageOf(error)}`);
         }
       }),
     );

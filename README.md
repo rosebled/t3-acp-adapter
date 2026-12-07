@@ -90,15 +90,15 @@ In Devin, a message's toolbar also has **Revert** and **Fork**:
 
 Reopened threads show each message's original time.
 
-These Devin features rely on private, undocumented parts of Devin's own files. If a Devin update renames or removes one of them, the matching feature would otherwise just stop working silently: instead, the adapter tells you once. When the companion extension below is installed the warning is a pop-up; without it, it is a short notice at the start of your next message in the chat. The adapter remembers what it has reported, so each change is mentioned only once.
+These Devin features rely on private, undocumented parts of Devin's own files. If a Devin update renames or removes one of them, the matching feature would otherwise just stop working silently: instead, the adapter tells you once. When the T3 Code for Devin extension below is installed the warning is a pop-up; without it, it is a short notice at the start of your next message in the chat. The adapter remembers what it has reported, so each change is mentioned only once.
 
-### Keep / Reject on T3's edits in Devin
+### The T3 Code for Devin extension: Keep / Reject on T3's edits
 
-Devin's own edit review only covers its built-in agent. For T3's edits, install the companion extension in [`extension/`](extension/):
+Devin's own edit review only covers its built-in agent. For T3's edits, install the T3 Code for Devin extension in [`extension/`](extension/) (it also shows the adapter's warnings above as pop-ups):
 
 ```sh
 cd extension && npm install && npm run build && npm run package
-/Applications/Devin.app/Contents/Resources/app/bin/devin-desktop --install-extension t3-edit-review.vsix
+/Applications/Devin.app/Contents/Resources/app/bin/devin-desktop --install-extension t3-code-devin.vsix
 ```
 
 Then run **Developer: Reload Window**. From then on, each edit T3 finishes in a Devin session shows in the file with its changed lines highlighted and **Keep** / **Reject** above it (**Delete** for a file T3 created). The Explorer's **T3 Changes** list has every pending edit, with Keep All / Reject All, and the status bar counts them. Reject puts back only the lines T3 changed and saves the file; if you've changed those lines since, it leaves them and says why. T3 hears about a rejected change with your next message in that thread: the adapter attaches it as a review comment (the file, the line and the agent's diff), so the agent doesn't build on code that's gone. Edits taken back with Revert or `/undo-edits` drop out of the list.
