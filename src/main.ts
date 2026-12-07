@@ -12,12 +12,13 @@ interface Args {
   serverUrl?: string;
   cliPath?: string;
   keepEditorChoices: boolean;
+  noUpdateCheck: boolean;
   help: boolean;
   version: boolean;
 }
 
 function parseArgs(argv: ReadonlyArray<string>): Args {
-  const args: Args = { keepEditorChoices: false, help: false, version: false };
+  const args: Args = { keepEditorChoices: false, noUpdateCheck: false, help: false, version: false };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index]!;
     const [name, inline] = arg.startsWith("--") && arg.includes("=") ? [arg.slice(0, arg.indexOf("=")), arg.slice(arg.indexOf("=") + 1)] : [arg, undefined];
@@ -43,6 +44,9 @@ function parseArgs(argv: ReadonlyArray<string>): Args {
         break;
       case "--keep-editor-choices":
         args.keepEditorChoices = true;
+        break;
+      case "--no-update-check":
+        args.noUpdateCheck = true;
         break;
       case "--help":
       case "-h":
@@ -73,12 +77,14 @@ Options:
   --cli <path>             Path to the t3 CLI
   --keep-editor-choices    Apply the model, approval and reasoning choices the editor
                            remembers for new sessions (default: start on T3's project defaults)
+  --no-update-check        Don't check GitHub at launch for a newer adapter
   -h, --help               Show this help
   -v, --version            Show the version
 
 Environment:
   T3_ACP_ADAPTER_SERVER_URL        Same as --server
   T3_ACP_ADAPTER_CLI               Same as --cli
+  T3_ACP_ADAPTER_NO_UPDATE_CHECK=1 Same as --no-update-check
   T3_ACP_ADAPTER_DEBUG=1           Verbose logs on stderr
 `;
 }
@@ -94,12 +100,14 @@ async function main(): Promise<void> {
     return;
   }
 
+  const noUpdateCheck = args.noUpdateCheck || process.env.T3_ACP_ADAPTER_NO_UPDATE_CHECK === "1";
   const agent = new T3AcpAgent({
     ...(args.provider === undefined ? {} : { provider: args.provider }),
     ...(args.model === undefined ? {} : { model: args.model }),
     ...(args.serverUrl === undefined ? {} : { serverUrl: args.serverUrl }),
     ...(args.cliPath === undefined ? {} : { cliPath: args.cliPath }),
     ...(args.keepEditorChoices ? { ignoreReplayedChoicesMs: 0 } : {}),
+    ...(noUpdateCheck ? { updateCheck: { disabled: true } } : {}),
   });
 
   const stream = acp.ndJsonStream(

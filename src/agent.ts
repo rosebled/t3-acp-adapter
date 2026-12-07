@@ -23,6 +23,8 @@ import {
   DEVIN_TIMESTAMP,
   DevinHealth,
 } from "./devin-health.js";
+import { NoticeBoard } from "./notices.js";
+import { UpdateChecker, type UpdateCheckOptions } from "./update.js";
 import { ServerAuth } from "./t3/auth.js";
 import {
   T3Client,
@@ -609,6 +611,8 @@ export interface AgentOptions {
   readonly rollbackPollMs?: number;
   /** Overrides for the Devin health check; tests point them at temp folders. */
   readonly devinHealth?: { readonly configDir?: string; readonly appDir?: string | null };
+  /** Overrides for the launch update check; tests point it at temp folders and fake network and git. */
+  readonly updateCheck?: UpdateCheckOptions;
 }
 
 const DEFAULT_IGNORE_REPLAYED_CHOICES_MS = 1_500;
@@ -761,6 +765,11 @@ export class T3AcpAgent {
   private readonly fetchQueue: Array<() => void> = [];
   /** Notices when a Devin update changes the private extensions the adapter relies on. */
   private readonly devinHealth: DevinHealth;
+  /** The one notice board both the health check and the update check offer through. */
+  private readonly notices: NoticeBoard;
+  /** The launch update check for the adapter's own checkout. */
+  private readonly updateCheck: UpdateChecker;
+  private updateCheckDone: Promise<void> = Promise.resolve();
 
   constructor(private readonly options: AgentOptions = {}, client?: T3Api) {
     this.client =
@@ -771,10 +780,18 @@ export class T3AcpAgent {
     this.reconnectGraceMs = options.reconnectGraceMs ?? DEFAULT_RECONNECT_GRACE_MS;
     this.ignoreReplayedChoicesMs = options.ignoreReplayedChoicesMs ?? DEFAULT_IGNORE_REPLAYED_CHOICES_MS;
     this.titleSettleMs = options.titleSettleMs ?? DEFAULT_TITLE_SETTLE_MS;
+    const configDir = options.devinHealth?.configDir ?? options.updateCheck?.configDir;
+    this.notices = new NoticeBoard({ ...(configDir === undefined ? {} : { configDir }) });
     this.devinHealth = new DevinHealth({
-      ...(options.devinHealth?.configDir === undefined ? {} : { configDir: options.devinHealth.configDir }),
       ...(options.devinHealth?.appDir === undefined ? {} : { appDir: options.devinHealth.appDir }),
+      board: this.notices,
     });
+    this.updateCheck = new UpdateChecker({ ...options.updateCheck }, this.notices);
+  }
+
+  /** Settles once the launch update check finished; for tests and tools. */
+  whenUpdateChecked(): Promise<void> {
+    return this.updateCheckDone;
   }
 
   app(): acp.AgentApp {
@@ -835,6 +852,8 @@ export class T3AcpAgent {
         })
         .catch((error: unknown) => debug(`the Devin health check failed: ${describeError(error)}`));
     }
+    // Every client hears about a newer adapter, once per version; the check never delays this reply.
+    this.updateCheckDone = this.updateCheck.begin();
     const devinCapabilities: Record<string, unknown> = {
       ...(this.devinRevert
         ? { [DEVIN_REVERT_FLAG]: true, [DEVIN_REVERT_BY_USER_MESSAGE_ID]: true, [DEVIN_REVERT_HISTORY_REWOUND]: true }
@@ -1611,26 +1630,26 @@ export class T3AcpAgent {
   }
 
   /**
-   * Devin health notices with no pop-up to go to: they go into the chat as one update, before
-   * anything else for this prompt, then count as shown.
+   * Notices with no pop-up to go to (or with the extension not installed): they go into the chat as
+   * one update, before anything else for this prompt, then count as shown.
    */
-  private async sendDevinNotices(session: SessionState): Promise<void> {
-    if (!this.devinClient || session.muted || session.closed) return;
+  private async sendNotices(session: SessionState): Promise<void> {
+    if (session.muted || session.closed) return;
     // Taken at once, so a prompt in another session meanwhile doesn't send them too.
-    const notices = this.devinHealth.take();
+    const notices = this.notices.take();
     if (notices.length === 0) return;
     this.notifyUpdate(session, {
       sessionUpdate: "agent_message_chunk",
       // The blank line keeps the reply that follows from running into the notice.
-      content: { type: "text", text: `${notices.map((notice) => `⚠️ ${notice.message}`).join("\n\n")}\n\n` },
+      content: { type: "text", text: `${notices.map((notice) => `⚠️ ${notice.chatMessage ?? notice.message}`).join("\n\n")}\n\n` },
     });
     await session.notifications;
     if (session.closed) {
       // The update may never have gone out; another session can show them.
-      this.devinHealth.putBack(notices);
+      this.notices.putBack(notices);
       return;
     }
-    await this.devinHealth.markSent(notices);
+    await this.notices.markSent(notices);
   }
 
   private async prompt(params: acp.PromptRequest): Promise<acp.PromptResponse> {
@@ -1675,7 +1694,7 @@ export class T3AcpAgent {
     let dispatchedQueued: boolean | undefined;
     try {
       // Only once the prompt is accepted and any reopened history has been replayed.
-      await this.sendDevinNotices(session);
+      await this.sendNotices(session);
       const threadId = await Promise.race([this.ensureThread(session), active.outcomePromise.then(() => undefined)]);
       if (threadId !== undefined) await Promise.race([this.waitForSnapshot(session, 10_000), active.outcomePromise]);
       // Edits the user took back outside T3 since the last message go along with this one.

@@ -44,6 +44,8 @@ Open the agent panel, pick **T3 Code** from the new-thread menu, and send a prom
 
 To update, run `git pull && npm run build`, then restart the agent (in Zed or Lathe, use **Reload Agent** in the panel's ⋯ menu, or restart the editor).
 
+At launch the adapter also checks GitHub for a newer commit on `main` and tells you once per new version. In Devin Desktop, with the T3 Code for Devin extension installed, the notice is a pop-up with **Update** and **Later**; elsewhere it is a short notice at the start of your next message. **Update** runs `git pull --ff-only` and `npm run build` for you and, when the extension's own code changed, rebuilds and reinstalls it too, then offers to reload; nothing is installed without that click. The check is one request to the public GitHub API (the repository, your local commit and `main`), at most once a day, with no token and nothing identifying you. Pass `--no-update-check` (or set `T3_ACP_ADAPTER_NO_UPDATE_CHECK=1`) to turn it off.
+
 ### Devin Desktop
 
 Devin Desktop reads custom ACP agents from a local registry file, `~/.windsurf/acp/registry.json` (the command palette's **Devin: Open Local ACP Agent Registry** opens it). Add an entry for the adapter:
@@ -113,6 +115,7 @@ Add these to `args` after the path to `main.js`:
 | `--server <url>` | `T3_ACP_ADAPTER_SERVER_URL` | T3 server URL (default `http://127.0.0.1:3773`) |
 | `--cli <path>` | `T3_ACP_ADAPTER_CLI` | Path to the `t3` CLI |
 | `--keep-editor-choices` | | Apply the menu choices the editor remembers (see below) |
+| `--no-update-check` | `T3_ACP_ADAPTER_NO_UPDATE_CHECK=1` | Don't check GitHub at launch for a newer adapter |
 | | `T3_ACP_ADAPTER_DEBUG=1` | Verbose logs on stderr |
 
 Put environment variables in the agent's `"env"` object in the editor settings.

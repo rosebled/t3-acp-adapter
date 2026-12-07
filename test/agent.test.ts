@@ -7,6 +7,7 @@ import { test } from "node:test";
 import * as acp from "@agentclientprotocol/sdk";
 
 import { T3AcpAgent, type T3Api } from "../src/agent.js";
+import type { GitRunner, UpdateCheckOptions } from "../src/update.js";
 import type { T3ProviderCatalog } from "../src/t3/commands.js";
 import type { ImageUpload } from "../src/t3/map.js";
 import { claimRejected, recordRejected } from "../src/t3/rejected.js";
@@ -289,11 +290,19 @@ async function withAgent(
     devinMeta?: Record<string, unknown>;
     clientVersion?: string;
     devinHealth?: { configDir?: string; appDir?: string | null };
+    /** Injected so tests never reach the network or the real checkout; disabled by default. */
+    updateCheck?: UpdateCheckOptions;
   } = {},
 ): Promise<void> {
-  const { subagents, forms, devin, devinSubagents, devinMeta, clientVersion, devinHealth, ...agentOptions } = options;
+  const { subagents, forms, devin, devinSubagents, devinMeta, clientVersion, devinHealth, updateCheck, ...agentOptions } = options;
   const agent = new T3AcpAgent(
-    { ignoreReplayedChoicesMs: 0, rollbackPollMs: 5, ...(devinHealth === undefined ? {} : { devinHealth }), ...agentOptions },
+    {
+      ignoreReplayedChoicesMs: 0,
+      rollbackPollMs: 5,
+      ...(devinHealth === undefined ? {} : { devinHealth }),
+      updateCheck: updateCheck ?? { disabled: true },
+      ...agentOptions,
+    },
     fake.api(),
   );
   const editor: Editor = {
@@ -740,7 +749,7 @@ test("closing the adapter while a session's thread is being created starts no re
     release = resolve;
   });
   fake.subscribeFailures = 1_000;
-  const agent = new T3AcpAgent({}, fake.api());
+  const agent = new T3AcpAgent({ updateCheck: { disabled: true } }, fake.api());
   const app = acp.client({ name: "test-editor" });
   await app.connectWith(agent.app(), async (context) => {
     await context.request(acp.methods.agent.initialize, { protocolVersion: 1, clientCapabilities: {} });
@@ -786,7 +795,7 @@ test("a cancel pending when a reconnect snapshot shows the run already finished 
   api.interruptRun = async () => {
     interrupts += 1;
   };
-  const agent = new T3AcpAgent({}, api);
+  const agent = new T3AcpAgent({ updateCheck: { disabled: true } }, api);
   const app = acp.client({ name: "test-editor" });
   try {
     await app.connectWith(agent.app(), async (context) => {
@@ -994,7 +1003,7 @@ test("a failed dispatch marks the waiting card failed before the prompt reports 
   api.dispatchMessage = async () => {
     throw new Error("dispatch boom");
   };
-  const agent = new T3AcpAgent({}, api as unknown as T3Api);
+  const agent = new T3AcpAgent({ updateCheck: { disabled: true } }, api as unknown as T3Api);
   const order: string[] = [];
   const app = acp.client({ name: "test-editor" });
   app.onNotification(acp.methods.client.session.update, (context) => {
@@ -1512,7 +1521,7 @@ function shellThread(id: string, fields: Record<string, unknown> = {}): Record<s
 
 test("the editor is told the adapter can list, load, resume and close sessions", async () => {
   const fake = new FakeT3();
-  const agent = new T3AcpAgent({}, fake.api());
+  const agent = new T3AcpAgent({ updateCheck: { disabled: true } }, fake.api());
   const app = acp.client({ name: "test-editor" });
   try {
     await app.connectWith(agent.app(), async (context) => {
@@ -3151,7 +3160,7 @@ test("pasted images are advertised and sent to T3 with the prompt", async () => 
 });
 
 test("the agent tells the editor it accepts images", async () => {
-  const agent = new T3AcpAgent({ ignoreReplayedChoicesMs: 0 }, new FakeT3().api());
+  const agent = new T3AcpAgent({ ignoreReplayedChoicesMs: 0, updateCheck: { disabled: true } }, new FakeT3().api());
   const app = acp.client({ name: "test-editor" });
   try {
     await app.connectWith(agent.app(), async (context) => {
@@ -4062,6 +4071,49 @@ test("a non-Devin client gets no Devin health notice and no health files", async
       assert.equal(existsSync(path.join(configDir, "t3-acp-adapter")), false, "the health check never ran");
     },
     { devinHealth: { configDir, appDir: null } },
+  );
+});
+
+test("a non-Devin client hears about a newer adapter at the start of its next prompt", async () => {
+  const fake = new FakeT3();
+  const configDir = mkdtempSync(path.join(os.tmpdir(), "t3-acp-update-"));
+  const repoDir = mkdtempSync(path.join(os.tmpdir(), "t3-acp-update-repo-"));
+  mkdirSync(path.join(repoDir, ".git"));
+  const localSha = "1".repeat(40);
+  const latestSha = "2".repeat(40);
+  const git: GitRunner = async (args) => {
+    switch (args.join(" ")) {
+      case "rev-parse --abbrev-ref HEAD":
+        return { code: 0, stdout: "main\n", stderr: "" };
+      case "rev-parse HEAD":
+        return { code: 0, stdout: `${localSha}\n`, stderr: "" };
+      case "status --porcelain":
+        return { code: 0, stdout: "", stderr: "" };
+      case "remote get-url origin":
+        return { code: 0, stdout: "https://github.com/rosebled/t3-acp-adapter.git\n", stderr: "" };
+      default:
+        return { code: 1, stdout: "", stderr: "" };
+    }
+  };
+  const fetch: NonNullable<UpdateCheckOptions["fetch"]> = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({ ahead_by: 2, behind_by: 0, commits: [{ sha: "aaaa" }, { sha: latestSha }], files: [] }),
+  });
+  await withAgent(
+    fake,
+    async (context, editor, agent) => {
+      await agent.whenUpdateChecked();
+      const sessionId = await newSession(context, fake);
+      fake.onDispatch = (messageId) => fake.emit({ type: "run.created", payload: { id: "run-update", userMessageId: messageId, status: "completed" } });
+      await prompt(context, sessionId, "hello");
+      const first = updatesFor(editor, sessionId)[0] as { content?: { text?: string } };
+      const text = first.content?.text ?? "";
+      assert.match(text, /^⚠️ T3 adapter: an update is available \(2 new changes\)\. To install it, run `git pull && npm run build` in /);
+      assert.ok(text.includes(repoDir), "the chat names the checkout to update");
+      assert.match(text, /then restart the agent\.\n\n$/);
+    },
+    { updateCheck: { configDir, repoDir, git, fetch } },
   );
 });
 

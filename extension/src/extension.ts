@@ -3,13 +3,14 @@
  * Reject on each, in Devin Desktop or any VS Code-based editor.
  */
 
-import { promises as fs, watch as watchDirectory, type FSWatcher } from "node:fs";
+import { execFile } from "node:child_process";
+import { existsSync, promises as fs, watch as watchDirectory, type FSWatcher } from "node:fs";
 import * as path from "node:path";
 import * as vscode from "vscode";
 
 import { recordRejected } from "../../src/t3/rejected.js";
 import { reviewFolder, type ReviewEntry } from "../../src/t3/review.js";
-import { NOTICE_FORMAT, noticesFolder } from "../../src/devin-health.js";
+import { NOTICE_FORMAT, noticesFolder, type NoticeAction } from "../../src/notices.js";
 import {
   changedLines,
   entryState,
@@ -441,9 +442,14 @@ class HealthNotices implements vscode.Disposable {
   private fsWatcher: FSWatcher | undefined;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private queue: Promise<void> = Promise.resolve();
+  private updating = false;
   private disposed = false;
 
-  constructor(private readonly log: vscode.OutputChannel) {}
+  constructor(
+    private readonly log: vscode.OutputChannel,
+    /** This extension's install folder, to tell whether an update changed its own code. */
+    private readonly extensionPath: string,
+  ) {}
 
   start(): void {
     this.enqueue(async () => {
@@ -548,7 +554,9 @@ class HealthNotices implements vscode.Disposable {
       } catch {
         continue; // another window took it
       }
+      const action = updateAction(entry.action);
       if (entry.level === "warning") void vscode.window.showWarningMessage(entry.message);
+      else if (action !== undefined) void this.showUpdate(entry.message, action);
       else void vscode.window.showInformationMessage(entry.message);
       try {
         await fs.rm(claimed, { force: true });
@@ -556,6 +564,129 @@ class HealthNotices implements vscode.Disposable {
         this.log.appendLine(`[${new Date().toISOString()}] can't delete ${name}: ${messageOf(error)}`);
       }
     }
+  }
+
+  /** An update notice: the pop-up offers Update / Later when the extension can apply it. */
+  private async showUpdate(message: string, action: NoticeAction): Promise<void> {
+    if (!action.canApply) {
+      void vscode.window.showInformationMessage(message);
+      return;
+    }
+    const choice = await vscode.window.showInformationMessage(message, "Update", "Later");
+    if (choice !== "Update") return;
+    await this.applyUpdate(action);
+  }
+
+  /** Pulls and rebuilds the adapter, only on request, and only one at a time. */
+  private async applyUpdate(action: NoticeAction): Promise<void> {
+    if (this.updating) return;
+    this.updating = true;
+    try {
+      let result: UpdateResult;
+      try {
+        result = await vscode.window.withProgress(
+          { location: vscode.ProgressLocation.Notification, title: "Updating T3 adapter…", cancellable: false },
+          async () => this.runUpdate(action),
+        );
+      } catch (error) {
+        const step = error instanceof UpdateStepError ? error.step : "the update";
+        const detail = error instanceof UpdateStepError ? error.message : messageOf(error);
+        const choice = await vscode.window.showErrorMessage(`T3 adapter update failed at ${step}: ${detail}`, "Show Log");
+        if (choice === "Show Log") this.log.show();
+        return;
+      }
+      if (result === "current") {
+        void vscode.window.showInformationMessage("T3 adapter is already up to date.");
+        return;
+      }
+      if (result === "reinstalled") {
+        const choice = await vscode.window.showInformationMessage("T3 adapter updated. Reload the window to use it.", "Reload Window");
+        if (choice === "Reload Window") void vscode.commands.executeCommand("workbench.action.reloadWindow");
+        return;
+      }
+      const choice = await vscode.window.showInformationMessage("T3 adapter updated. Reload the agent to use it.", "Reload ACP Connections");
+      if (choice !== "Reload ACP Connections") return;
+      try {
+        await vscode.commands.executeCommand("devin.reloadAcpConnections");
+      } catch {
+        // Other VS Code editors have no Devin command; there the agent is restarted by hand.
+        void vscode.window.showInformationMessage("Reload the agent to use the update: start it again from this chat.");
+      }
+    } finally {
+      this.updating = false;
+    }
+  }
+
+  /**
+   * `git pull --ff-only` and a build of the adapter, plus the extension when its own code changed.
+   * The checkout is checked again first: it may have changed since the notice was shown.
+   */
+  private async runUpdate(action: NoticeAction): Promise<UpdateResult> {
+    const repo = action.repo;
+    const env = commandEnv(action.nodePath);
+    const npm = process.platform === "win32" ? "npm.cmd" : "npm";
+    const npmOptions = (cwd: string): { cwd: string; env: NodeJS.ProcessEnv; shell?: boolean } => ({
+      cwd,
+      env,
+      // npm on Windows is a .cmd shim, which execFile needs a shell to run; git doesn't.
+      ...(process.platform === "win32" ? { shell: true } : {}),
+    });
+    const git = (args: string[], step: string): Promise<string> => this.exec("git", args, { cwd: repo, env }, step);
+
+    // Another Devin window may be updating the same checkout.
+    const release = await acquireLock(path.join(path.dirname(this.folder), "update.lock"));
+    if (release === undefined) throw new UpdateStepError("the start", "another window is already updating the T3 adapter");
+    try {
+      const branch = (await git(["rev-parse", "--abbrev-ref", "HEAD"], "git rev-parse")).trim();
+      if (branch !== "main") throw new UpdateStepError("the start", `the adapter checkout is on ${branch}, not main; update it yourself`);
+      if ((await git(["status", "--porcelain"], "git status")).trim() !== "") {
+        throw new UpdateStepError("the start", "the adapter checkout has local changes; update it yourself (git pull, then npm run build)");
+      }
+
+      const before = (await git(["rev-parse", "HEAD"], "git rev-parse HEAD")).trim();
+      await git(["pull", "--ff-only"], "git pull");
+      const after = (await git(["rev-parse", "HEAD"], "git rev-parse HEAD")).trim();
+      if (before === after) return "current";
+      const changed = (await git(["diff", "--name-only", before, after], "git diff"))
+        .split("\n")
+        .map((file) => file.trim())
+        .filter((file) => file !== "");
+
+      const needsInstall = (folder: string, prefix: string): boolean =>
+        !existsSync(path.join(folder, "node_modules")) || changed.some((file) => file === `${prefix}package.json` || file === `${prefix}package-lock.json`);
+      if (needsInstall(repo, "")) await this.exec(npm, ["install", "--no-audit", "--no-fund"], npmOptions(repo), "npm install");
+      await this.exec(npm, ["run", "build"], npmOptions(repo), "npm run build");
+
+      // The extension bundles some of the adapter's own files too, so rather than guess from the
+      // changed paths, rebuild it and compare with the copy that's running.
+      const extension = path.join(repo, "extension");
+      if (needsInstall(extension, "extension/")) {
+        await this.exec(npm, ["install", "--no-audit", "--no-fund"], npmOptions(extension), "npm install (extension)");
+      }
+      await this.exec(npm, ["run", "build"], npmOptions(extension), "npm run build (extension)");
+      // package.json too: it holds the commands, menus and views.
+      const unchanged =
+        (await sameFile(path.join(extension, "dist", "extension.js"), path.join(this.extensionPath, "dist", "extension.js"))) &&
+        (await sameManifest(path.join(extension, "package.json"), path.join(this.extensionPath, "package.json")));
+      if (unchanged) return "updated";
+      await this.exec(npm, ["run", "package"], npmOptions(extension), "npm run package (extension)");
+      await vscode.commands.executeCommand("workbench.extensions.installExtension", vscode.Uri.file(path.join(extension, "t3-code-devin.vsix")));
+      return "reinstalled";
+    } finally {
+      await release();
+    }
+  }
+
+  private exec(command: string, args: string[], options: { cwd: string; env: NodeJS.ProcessEnv; shell?: boolean }, step: string): Promise<string> {
+    this.log.appendLine(`[${new Date().toISOString()}] ${step}: ${command} ${args.join(" ")}`);
+    return new Promise<string>((resolve, reject) => {
+      execFile(command, args, { ...options, timeout: 10 * 60_000, windowsHide: true, maxBuffer: 10 * 1024 * 1024 }, (error, stdout, stderr) => {
+        if (stdout !== "") this.log.append(stdout);
+        if (stderr !== "") this.log.append(stderr);
+        if (error === null) resolve(stdout);
+        else reject(new UpdateStepError(step, lastLine(stderr) || error.message));
+      });
+    });
   }
 
   dispose(): void {
@@ -570,11 +701,94 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
+/** An update action a notice may carry; anything else is left to an extension that knows it. */
+function updateAction(value: unknown): NoticeAction | undefined {
+  if (!isObject(value) || value.kind !== "update") return undefined;
+  if (typeof value.repo !== "string" || value.repo === "" || typeof value.nodePath !== "string" || value.nodePath === "") return undefined;
+  return {
+    kind: "update",
+    repo: value.repo,
+    nodePath: value.nodePath,
+    extensionChanged: value.extensionChanged === true,
+    canApply: value.canApply === true,
+  };
+}
+
+/** The PATH the editor's own process has, with the adapter's Node install first. */
+function commandEnv(nodePath: string): NodeJS.ProcessEnv {
+  const key = Object.keys(process.env).find((name) => name.toUpperCase() === "PATH") ?? "PATH";
+  return { ...process.env, [key]: `${path.dirname(nodePath)}${path.delimiter}${process.env[key] ?? ""}` };
+}
+
+/** The last non-empty line of a command's stderr, for the error message. */
+function lastLine(stderr: string): string {
+  const lines = stderr
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter((line) => line !== "");
+  const line = lines.at(-1) ?? "";
+  return line.length > 300 ? `${line.slice(0, 300)}…` : line;
+}
+
+/** What an update did: nothing new, the adapter only, or the extension too (needs a window reload). */
+type UpdateResult = "current" | "updated" | "reinstalled";
+
+/** A lock file shared by every window; one older than 15 minutes is left from a crash and taken over. */
+async function acquireLock(file: string): Promise<(() => Promise<void>) | undefined> {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const handle = await fs.open(file, "wx");
+      await handle.close();
+      return () => fs.rm(file, { force: true }).catch(() => undefined);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") return undefined;
+      const stat = await fs.stat(file).catch(() => undefined);
+      // Gone already: its holder just finished, so try again rather than delete someone else's lock.
+      if (stat === undefined) continue;
+      if (Date.now() - stat.mtimeMs < 15 * 60_000) return undefined;
+      await fs.rm(file, { force: true }).catch(() => undefined);
+    }
+  }
+  return undefined;
+}
+
+async function sameFile(left: string, right: string): Promise<boolean> {
+  try {
+    const [a, b] = await Promise.all([fs.readFile(left), fs.readFile(right)]);
+    return a.equals(b);
+  } catch {
+    return false;
+  }
+}
+
+/** Two package.json files say the same, ignoring the `__metadata` the editor adds on install. */
+async function sameManifest(left: string, right: string): Promise<boolean> {
+  const read = async (file: string): Promise<string> => {
+    const { __metadata: _ignored, ...manifest } = JSON.parse(await fs.readFile(file, "utf8")) as Record<string, unknown>;
+    return JSON.stringify(manifest);
+  };
+  try {
+    return (await read(left)) === (await read(right));
+  } catch {
+    return false;
+  }
+}
+
+/** A failed step of an update, named for the error message. */
+class UpdateStepError extends Error {
+  constructor(
+    readonly step: string,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
 export function activate(context: vscode.ExtensionContext): void {
   const log = vscode.window.createOutputChannel("T3 Code for Devin");
   context.subscriptions.push(log);
 
-  const notices = new HealthNotices(log);
+  const notices = new HealthNotices(log, context.extensionPath);
   context.subscriptions.push(notices);
   notices.start();
 

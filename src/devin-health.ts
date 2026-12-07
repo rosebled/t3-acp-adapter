@@ -14,8 +14,8 @@ import { existsSync, readFileSync } from "node:fs";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 
-import { debug, info, warn } from "./log.js";
-import { configFolder } from "./t3/review.js";
+import { debug } from "./log.js";
+import { NoticeBoard, type Notice } from "./notices.js";
 
 /** The Devin Desktop release the adapter's `cognition.ai/*` use was last checked against. */
 export const DEVIN_VERIFIED_VERSION = "3.16.16";
@@ -87,34 +87,6 @@ export const BUNDLE_NAMES: ReadonlyArray<{ name: string; feature: string }> = [
   { name: DEVIN_RENAME, feature: RENAME_FEATURE },
 ];
 
-/** Bumped when a notice's shape changes in a way older extensions can't read. */
-export const NOTICE_FORMAT = 1;
-
-export interface Notice {
-  readonly id: string;
-  readonly level: "warning" | "info";
-  readonly message: string;
-}
-
-/** What the companion extension shows: one file per notice, in the notices folder. */
-export interface NoticeEntry {
-  readonly format: typeof NOTICE_FORMAT;
-  readonly id: string;
-  readonly level: Notice["level"];
-  readonly message: string;
-  /** When the notice was made, ISO 8601. */
-  readonly at: string;
-}
-
-/** The folder the companion extension watches; the adapter only writes there once it exists. */
-export function noticesFolder(): string {
-  return path.join(configFolder(), "notices");
-}
-
-function healthStateFile(baseConfigDir?: string): string {
-  return path.join(configFolder(baseConfigDir), "devin-health.json");
-}
-
 function messageOf(error: unknown): string {
   if (error instanceof Error) return error.message;
   if (typeof error === "string") return error;
@@ -181,6 +153,8 @@ export interface DevinHealthOptions {
   readonly configDir?: string;
   /** Devin's app folder; undefined finds it, null skips the bundle check. */
   readonly appDir?: string | null;
+  /** The adapter's one notice board; defaults to one of its own for this config folder. */
+  readonly board?: NoticeBoard;
 }
 
 export interface DevinHealthInput {
@@ -196,28 +170,22 @@ interface CachedBundle {
 }
 
 /**
- * One adapter process's health check for a Devin client. Built from the client's initialize, so a
- * non-Devin client never touches the filesystem.
+ * One adapter process's health check for a Devin client. Built from the client's initialize, so the
+ * bundle is only read for a Devin client.
  */
 export class DevinHealth {
+  private readonly board: NoticeBoard;
   private readonly stateFile: string;
-  private readonly folder: string;
   private readonly appDir: string | null | undefined;
   private version = "unknown";
   private started = false;
-  /** Notice ids already shown (or written for the extension), persisted in the state file. */
-  private delivered = new Set<string>();
-  /** Notice ids handled in this process, so one problem is offered once even before it is saved. */
-  private seen = new Set<string>();
   private bundle: CachedBundle | undefined;
-  private pendingNotices: Notice[] = [];
-  private tasks: Array<Promise<void>> = [];
   private saving: Promise<void> = Promise.resolve();
   private done: Promise<void> = Promise.resolve();
 
   constructor(options: DevinHealthOptions = {}) {
-    this.stateFile = healthStateFile(options.configDir);
-    this.folder = options.configDir === undefined ? noticesFolder() : path.join(configFolder(options.configDir), "notices");
+    this.board = options.board ?? new NoticeBoard({ ...(options.configDir === undefined ? {} : { configDir: options.configDir }) });
+    this.stateFile = path.join(this.board.configFolder, "devin-health.json");
     this.appDir = options.appDir;
   }
 
@@ -230,9 +198,7 @@ export class DevinHealth {
     this.started = true;
     const version = typeof input.clientVersion === "string" ? input.clientVersion.trim() : "";
     this.version = version.length > 0 ? version : "unknown";
-    const state = this.readState();
-    this.delivered = new Set(state.shown);
-    this.bundle = state.bundle;
+    this.bundle = this.readState().bundle;
     for (const { flag, feature } of EXPECTED_CLIENT_FLAGS) {
       if (isObject(input.clientMeta) && input.clientMeta[flag] === true) continue;
       this.offer({
@@ -253,15 +219,12 @@ export class DevinHealth {
       level: "warning",
       message: `T3 adapter: Devin sent a ${kind} request the adapter couldn't read; Devin may have changed it.`,
     });
-    void this.drain().then(() => this.saveState());
+    void this.board.drain().then(() => this.saveState());
   }
 
   /** The notices waiting for the chat fallback, in the order they were found. */
   pending(): Notice[] {
-    // Another Devin window's adapter may have shown some since.
-    const shown = new Set(this.readState().shown);
-    this.pendingNotices = this.pendingNotices.filter((notice) => !shown.has(notice.id));
-    return [...this.pendingNotices];
+    return this.board.pending();
   }
 
   /**
@@ -269,22 +232,16 @@ export class DevinHealth {
    * send them too. Hand them to `markSent` once sent, or back to `putBack` if they weren't.
    */
   take(): Notice[] {
-    const notices = this.pending();
-    this.pendingNotices = [];
-    return notices;
+    return this.board.take();
   }
 
   putBack(notices: ReadonlyArray<Notice>): void {
-    this.pendingNotices = [...notices, ...this.pendingNotices.filter((pending) => !notices.some((notice) => notice.id === pending.id))];
+    this.board.putBack(notices);
   }
 
   /** The chat sent these notices; don't send them again. */
   async markSent(notices: ReadonlyArray<Notice>): Promise<void> {
-    for (const notice of notices) {
-      this.pendingNotices = this.pendingNotices.filter((pending) => pending.id !== notice.id);
-      this.delivered.add(notice.id);
-    }
-    await this.saveState();
+    await this.board.markSent(notices);
   }
 
   private async finish(): Promise<void> {
@@ -308,7 +265,7 @@ export class DevinHealth {
         message: `T3 adapter: Devin ${newer ? "updated to" : "is running"} ${this.version}. Its Devin features were last checked on ${DEVIN_VERIFIED_VERSION}; if any looks wrong, the adapter may need an update.${tail}`,
       });
     }
-    await this.drain();
+    await this.board.drain();
     await this.saveState();
   }
 
@@ -354,73 +311,31 @@ export class DevinHealth {
     return missing;
   }
 
-  /** Logs a notice once and hands it to the extension, or keeps it for the chat. */
+  /** Hands a notice to the shared board. */
   private offer(notice: Notice): void {
-    if (this.delivered.has(notice.id) || this.seen.has(notice.id)) return;
-    // Another Devin window's adapter may have shown it since this one started.
-    if (this.readState().shown.includes(notice.id)) {
-      this.delivered.add(notice.id);
-      return;
-    }
-    this.seen.add(notice.id);
-    if (notice.level === "warning") warn(notice.message);
-    else info(notice.message);
-    if (existsSync(this.folder)) this.tasks.push(this.writeNotice(notice));
-    else this.pendingNotices.push(notice);
+    this.board.offer(notice);
   }
 
-  /** One JSON file per notice, written under a temporary name and linked, as for edit review. */
-  private async writeNotice(notice: Notice): Promise<void> {
-    const file = path.join(this.folder, `${createHash("sha256").update(notice.id).digest("hex").slice(0, 24)}.json`);
-    const entry: NoticeEntry = {
-      format: NOTICE_FORMAT,
-      id: notice.id,
-      level: notice.level,
-      message: notice.message,
-      at: new Date().toISOString(),
-    };
-    const temporary = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-    try {
-      await fs.writeFile(temporary, `${JSON.stringify(entry)}\n`, { flag: "wx" });
-      await fs.link(temporary, file).catch((error: NodeJS.ErrnoException) => {
-        // Another window writing the same notice is fine: the extension shows the one file.
-        if (error.code !== "EEXIST") throw error;
-      });
-      this.delivered.add(notice.id);
-      await this.saveState();
-    } catch (error) {
-      debug(`can't hand a Devin health notice to the extension: ${messageOf(error)}`);
-      this.pendingNotices.push(notice);
-    } finally {
-      await fs.rm(temporary, { force: true }).catch(() => undefined);
-    }
-  }
-
-  private async drain(): Promise<void> {
-    while (this.tasks.length > 0) await Promise.allSettled(this.tasks.splice(0, this.tasks.length));
-  }
-
-  private readState(): { shown: string[]; bundle: CachedBundle | undefined } {
+  private readState(): { bundle: CachedBundle | undefined } {
     let raw: string;
     try {
       raw = readFileSync(this.stateFile, "utf8");
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") debug(`can't read ${this.stateFile}: ${messageOf(error)}`);
-      return { shown: [], bundle: undefined };
+      return { bundle: undefined };
     }
     try {
       const parsed: unknown = JSON.parse(raw);
-      if (!isObject(parsed)) return { shown: [], bundle: undefined };
-      const shown = Array.isArray(parsed.shown) ? parsed.shown.filter((id): id is string => typeof id === "string") : [];
+      if (!isObject(parsed)) return { bundle: undefined };
       const cached = parsed.bundle;
       const bundle =
         isObject(cached) && typeof cached.key === "string" && Array.isArray(cached.missing) && cached.missing.every((name) => typeof name === "string")
           ? { key: cached.key, missing: cached.missing as string[] }
           : undefined;
-      return { shown, bundle };
+      return { bundle };
     } catch (error) {
       debug(`can't read ${this.stateFile}: ${messageOf(error)}`);
-      return { shown: [], bundle: undefined };
+      return { bundle: undefined };
     }
   }
 
@@ -430,13 +345,11 @@ export class DevinHealth {
       const temporary = `${this.stateFile}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
       try {
         await fs.mkdir(path.dirname(this.stateFile), { recursive: true });
-        // Other Devin windows run their own adapter: keep what they've shown and cached too.
-        const onDisk = this.readState();
-        for (const id of onDisk.shown) this.delivered.add(id);
-        const bundle = this.bundle ?? onDisk.bundle;
+        const bundle = this.bundle ?? this.readState().bundle;
         const data = `${JSON.stringify({
           version: 1,
-          shown: [...this.delivered].sort(),
+          // An older adapter still reads this file; its shown ids live in the board's state now.
+          shown: this.board.knownIds(),
           ...(bundle === undefined ? {} : { bundle: { key: bundle.key, missing: bundle.missing } }),
         })}\n`;
         await fs.writeFile(temporary, data, { flag: "wx" });

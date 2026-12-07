@@ -11,9 +11,9 @@ import {
   DEVIN_VERIFIED_VERSION,
   DevinHealth,
   EXPECTED_CLIENT_FLAGS,
-  NOTICE_FORMAT,
   inspectDevinBundle,
 } from "../src/devin-health.js";
+import { NOTICE_FORMAT } from "../src/notices.js";
 
 function tempDir(prefix: string): string {
   return mkdtempSync(path.join(os.tmpdir(), prefix));
