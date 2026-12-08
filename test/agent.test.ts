@@ -4223,3 +4223,48 @@ test("a Devin request in a shape the adapter can't read fails as before and warn
     },
   );
 });
+
+test("an item or run status T3 added since the adapter was checked shows as a notice once", async () => {
+  const fake = new FakeT3();
+  const configDir = mkdtempSync(path.join(os.tmpdir(), "t3-acp-t3-health-"));
+  await withAgent(
+    fake,
+    async (context, editor) => {
+      const sessionId = await newSession(context, fake);
+      fake.onDispatch = (messageId) => {
+        fake.emit({ type: "run.created", payload: { id: "run-new-1", userMessageId: messageId, status: "running" } });
+        fake.item("run-new-1", { id: "odd-1", type: "hologram_call", status: "completed" });
+        fake.item("run-new-1", { id: "odd-2", type: "hologram_call", status: "completed" });
+        fake.emit({ type: "thread.archived", payload: {} });
+        fake.emit({ type: "run.updated", payload: { id: "run-new-1", userMessageId: messageId, status: "completed" } });
+      };
+      await prompt(context, sessionId, "hello");
+      assert.equal(
+        updatesFor(editor, sessionId).some((update) => JSON.stringify(update).includes("T3 adapter:")),
+        false,
+        "known T3 names raise nothing",
+      );
+
+      fake.onDispatch = (messageId) => {
+        fake.emit({ type: "run.created", payload: { id: "run-new-2", userMessageId: messageId, status: "levitating" } });
+        fake.emit({ type: "run.updated", payload: { id: "run-new-2", userMessageId: messageId, status: "completed" } });
+      };
+      await prompt(context, sessionId, "again");
+      const notices = updatesFor(editor, sessionId)
+        .map((update) => JSON.stringify(update))
+        .filter((text) => text.includes("T3 adapter:"));
+      assert.equal(notices.length, 1, "the item notice goes out with the next prompt");
+      assert.match(notices[0]!, /T3 sent a `hologram_call` item the adapter doesn't know/);
+      assert.ok(!notices[0]!.includes("levitating"), "the run status arrived after this prompt's notices were sent");
+
+      fake.onDispatch = (messageId) => fake.emit({ type: "run.created", payload: { id: "run-new-3", userMessageId: messageId, status: "completed" } });
+      await prompt(context, sessionId, "third");
+      const later = updatesFor(editor, sessionId)
+        .map((update) => JSON.stringify(update))
+        .filter((text) => text.includes("T3 adapter:"));
+      assert.equal(later.length, 2);
+      assert.match(later[1]!, /reported a run status `levitating` the adapter doesn't know/);
+    },
+    { devinHealth: { configDir, appDir: null } },
+  );
+});

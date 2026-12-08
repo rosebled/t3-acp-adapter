@@ -4,6 +4,8 @@
  * needs: requests, streamed chunks with acks, exits, interrupts and pings.
  */
 
+import { classifyT3Defect, type T3Incompatibility } from "./health.js";
+
 export type RequestId = string | number;
 
 export interface EncodedRequest {
@@ -120,6 +122,18 @@ export function decodeServerValue(parsed: unknown): ServerMessage | null {
     default:
       return null;
   }
+}
+
+/** Whether a failed exit says T3 no longer has the method or no longer accepts the payload's shape. */
+export function exitIncompatibility(exit: ServerExit): T3Incompatibility | undefined {
+  if (exit._tag === "Success") return undefined;
+  for (const item of exit.cause) {
+    if (item._tag !== "Die") continue;
+    const defect = isObject(item.defect) && typeof item.defect.message === "string" ? item.defect.message : item.defect;
+    const kind = classifyT3Defect(defect);
+    if (kind !== undefined) return kind;
+  }
+  return undefined;
 }
 
 /** A short human message for a failed exit, preferring T3's tagged error `message` field. */

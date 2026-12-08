@@ -1,8 +1,22 @@
 import { debug, describeError } from "../log.js";
-import { decodeServerMessage, encodeAck, encodeInterrupt, encodePing, encodeRequest, exitErrorMessage, type RequestId } from "./rpc.js";
+import type { T3Incompatibility } from "./health.js";
+import { decodeServerMessage, encodeAck, encodeInterrupt, encodePing, encodeRequest, exitErrorMessage, exitIncompatibility, type RequestId } from "./rpc.js";
 
 export class RpcTransportError extends Error {
   override readonly name = "RpcTransportError";
+
+  /** Set when T3 refused the request because it no longer has the method or its payload shape. */
+  constructor(
+    message: string,
+    readonly incompatible?: T3Incompatibility,
+  ) {
+    super(message);
+  }
+}
+
+export interface RpcSocketHooks {
+  /** A frame from T3 the adapter couldn't decode at all. */
+  readonly onUnreadableFrame?: () => void;
 }
 
 interface PendingRequest {
@@ -33,7 +47,10 @@ export class T3RpcSocket {
   private pingTimer: NodeJS.Timeout | undefined;
   private closed = false;
 
-  constructor(private readonly url: string) {}
+  constructor(
+    private readonly url: string,
+    private readonly hooks: RpcSocketHooks = {},
+  ) {}
 
   static urlFor(serverUrl: string, ticket: string): string {
     const url = new URL(serverUrl);
@@ -100,6 +117,11 @@ export class T3RpcSocket {
     const message = decodeServerMessage(data);
     if (message === null) {
       debug("ignored an unrecognized frame from the T3 server");
+      try {
+        this.hooks.onUnreadableFrame?.();
+      } catch (error) {
+        debug(`unreadable frame hook failed: ${describeError(error)}`);
+      }
       return;
     }
     switch (message._tag) {
@@ -138,7 +160,7 @@ export class T3RpcSocket {
         } else if (pending.interrupted) {
           pending.resolve(undefined);
         } else {
-          pending.reject(new RpcTransportError(exitErrorMessage(message.exit)));
+          pending.reject(new RpcTransportError(exitErrorMessage(message.exit), exitIncompatibility(message.exit)));
         }
         return;
       }

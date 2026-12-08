@@ -7,7 +7,8 @@ import type { ServerAuth } from "./auth.js";
 import type { T3ProviderCatalog } from "./commands.js";
 import type { ImageUpload } from "./map.js";
 import type { T3Provider } from "./models.js";
-import { T3RpcSocket, type RpcStream } from "./socket.js";
+import type { T3Health } from "./health.js";
+import { RpcTransportError, T3RpcSocket, type RpcStream } from "./socket.js";
 
 export interface ModelSelection {
   readonly instanceId: string;
@@ -134,7 +135,14 @@ export class T3Client {
   private socket: T3RpcSocket | undefined;
   private connecting: Promise<T3RpcSocket> | undefined;
 
+  private health: T3Health | undefined;
+
   constructor(private readonly auth: ServerAuth) {}
+
+  /** Reports T3 changes the adapter can't follow (refused requests, unreadable frames) to `health`. */
+  watchHealth(health: T3Health): void {
+    this.health = health;
+  }
 
   get serverUrl(): string {
     return this.auth.serverUrl;
@@ -153,8 +161,17 @@ export class T3Client {
     this.socket?.close();
     this.socket = undefined;
     const ticket = await this.auth.websocketTicket();
-    const socket = new T3RpcSocket(T3RpcSocket.urlFor(this.auth.serverUrl, ticket));
-    await socket.open();
+    const socket = new T3RpcSocket(T3RpcSocket.urlFor(this.auth.serverUrl, ticket), {
+      onUnreadableFrame: () => this.health?.unreadableFrame(),
+    });
+    try {
+      await socket.open();
+    } catch (error) {
+      // T3 refuses the upgrade outright when it moved to another protocol; say so plainly.
+      const reason = await this.health?.explainConnectFailure().catch(() => undefined);
+      if (reason !== undefined) throw new RpcTransportError(reason);
+      throw error;
+    }
     this.socket = socket;
     debug("connected to the T3 server");
     return socket;
@@ -174,15 +191,33 @@ export class T3Client {
       if (this.socket === socket && !socket.isOpen) {
         this.socket = undefined;
         const retry = await this.connect();
-        return retry.request<T>(tag, payload);
+        return await retry.request<T>(tag, payload).catch((retryError: unknown) => {
+          throw this.noteRefusal(retryError, tag, payload);
+        });
       }
-      throw error;
+      throw this.noteRefusal(error, tag, payload);
     }
   }
 
   async stream(tag: string, payload: unknown, onValues: (values: ReadonlyArray<unknown>) => void): Promise<RpcStream> {
     const socket = await this.connect();
-    return socket.stream(tag, payload, onValues);
+    const stream = socket.stream(tag, payload, onValues);
+    return {
+      requestId: stream.requestId,
+      interrupt: () => stream.interrupt(),
+      done: stream.done.catch((error: unknown) => {
+        throw this.noteRefusal(error, tag, payload);
+      }),
+    };
+  }
+
+  /** Tells the health check when T3 refused a request because T3 changed; hands the error back. */
+  private noteRefusal(error: unknown, tag: string, payload: unknown): unknown {
+    if (error instanceof RpcTransportError && error.incompatible !== undefined) {
+      const command = typeof payload === "object" && payload !== null ? (payload as { type?: unknown }).type : undefined;
+      this.health?.rejected(tag, error.incompatible, tag === "orchestration.dispatchCommand" && typeof command === "string" ? command : undefined);
+    }
+    return error;
   }
 
   async dispatch(command: Record<string, unknown>): Promise<number> {

@@ -51,12 +51,13 @@ export interface T3TurnItem {
   readonly responseMode?: string;
   /** On `proposed_plan` items. */
   readonly markdown?: string;
-  /** On `secret_request`, `link_request` and `feedback_request` items. */
+  /** On `secret_request`, `link_request`, `handoff_request` and `feedback_request` items. */
   readonly label?: string;
   readonly url?: string;
   readonly secretStatus?: string;
   readonly linkStatus?: string;
   readonly feedbackStatus?: string;
+  readonly handoffStatus?: string;
   readonly preview?: unknown;
 }
 
@@ -515,6 +516,17 @@ export function describeToolItem(item: T3TurnItem, cwd: string, options: Describ
         kind: "other",
         status: requestCardStatus(item.linkStatus, "linked"),
         content: [textContent(reason.length > 0 ? `${reason}\n\n${note}` : note)],
+      };
+    }
+    case "handoff_request": {
+      const label = typeof item.label === "string" ? item.label.trim() : "";
+      const note = "Answer it in T3 Code.";
+      return {
+        toolCallId: toolCallIdFor(item),
+        title: label.length > 0 ? `T3 wants to move this thread to ${label}` : "T3 wants to move this thread to another machine",
+        kind: "other",
+        status: requestCardStatus(item.handoffStatus, "accepted"),
+        content: [textContent(note)],
       };
     }
     case "feedback_request": {

@@ -11,6 +11,7 @@ import { DevinSetup, setupNotice, type DevinSetupOptions } from "./devin/setup.j
 import { NoticeBoard } from "./notices.js";
 import { UpdateChecker, type UpdateCheckOptions } from "./update.js";
 import { ServerAuth } from "./t3/auth.js";
+import { T3Health, type DescriptorFetch } from "./t3/health.js";
 import {
   T3Client,
   canonicalPath,
@@ -490,6 +491,8 @@ export interface AgentOptions {
   readonly devinHealth?: { readonly configDir?: string; readonly appDir?: string | null };
   /** Overrides for the launch update check; tests point it at temp folders and fake network and git. */
   readonly updateCheck?: UpdateCheckOptions;
+  /** Overrides for the T3 change check; tests fake T3's environment descriptor. */
+  readonly t3Health?: { readonly fetch?: DescriptorFetch; readonly serverUrl?: string };
   /** Devin: set the adapter up in Devin Desktop when it's installed, and remove that once it's gone. Off unless given. */
   readonly devinSetup?: DevinSetupOptions;
 }
@@ -642,6 +645,8 @@ export class T3AcpAgent {
   private readonly notices: NoticeBoard;
   /** The launch update check for the adapter's own checkout. */
   private readonly updateCheck: UpdateChecker;
+  /** Notices T3 changes the adapter can't follow. */
+  private readonly t3Health: T3Health;
   private updateCheckDone: Promise<void> = Promise.resolve();
   /** Lathe's review notifications, recorded in the order they arrived. */
   private reviewNotes: Promise<void> = Promise.resolve();
@@ -664,6 +669,13 @@ export class T3AcpAgent {
       board: this.notices,
     });
     this.updateCheck = new UpdateChecker({ ...options.updateCheck }, this.notices);
+    const serverUrl = options.t3Health?.serverUrl ?? (this.client as { serverUrl?: unknown }).serverUrl;
+    this.t3Health = new T3Health({
+      board: this.notices,
+      ...(typeof serverUrl === "string" ? { serverUrl } : {}),
+      ...(options.t3Health?.fetch === undefined ? {} : { fetch: options.t3Health.fetch }),
+    });
+    (this.client as { watchHealth?: (health: T3Health) => void }).watchHealth?.(this.t3Health);
     this.devinSetup = options.devinSetup === undefined ? undefined : new DevinSetup(options.devinSetup);
   }
 
@@ -719,6 +731,8 @@ export class T3AcpAgent {
     const devinCapabilities = this.devin.initialize(params);
     // Every client hears about a newer adapter, once per version; the check never delays this reply.
     this.updateCheckDone = this.updateCheck.begin();
+    // T3's version and protocol, for the notices about T3 changes; never delays this reply.
+    void this.t3Health.begin();
     // Devin: in the background; a change shows as a notice like the update check's.
     void this.devinSetup?.sync().then((report) => {
       const message = setupNotice(report);
@@ -1805,6 +1819,7 @@ export class T3AcpAgent {
         continue;
       }
       if (value.kind === "event" && isObject(value.event)) {
+        this.t3Health.eventType(value.event.type);
         if (value.event.type === "runtime-request.updated") this.trackApprovalResolution(session, value.event.payload);
         this.trackRun(session, value.event);
         this.trackThreadSettings(session, value.event);
@@ -1819,6 +1834,7 @@ export class T3AcpAgent {
       }
       if (value.kind === "unknown-event") {
         debug(`ignored unknown T3 thread event ${String(value.eventType)}`);
+        this.t3Health.eventType(value.eventType);
         continue;
       }
       if (value.kind !== "synchronized") {
@@ -1852,6 +1868,7 @@ export class T3AcpAgent {
     session.runs.clear();
     for (const run of runs) {
       if (isObject(run) && typeof run.id === "string" && typeof run.status === "string") {
+        this.t3Health.runStatus(run.status);
         session.runs.set(run.id, run.status);
         // After a reconnect, runs that ended while cut off no longer wait on their prompts.
         if (terminalOutcome(run.status) !== undefined) this.settleRunApprovals(session, run.id);
@@ -1961,6 +1978,7 @@ export class T3AcpAgent {
     if (event.type !== "run.created" && event.type !== "run.updated") return;
     const payload = event.payload;
     if (isObject(payload) && typeof payload.id === "string" && typeof payload.status === "string") {
+      this.t3Health.runStatus(payload.status);
       session.runs.set(payload.id, payload.status);
       if (terminalOutcome(payload.status) !== undefined) this.settleRunApprovals(session, payload.id);
       if (terminalOutcome(payload.status) !== undefined || payload.status === "rolled_back") this.devin.scheduleRevertSteps(session);
@@ -2376,10 +2394,12 @@ export class T3AcpAgent {
       case "proposed_plan":
       case "secret_request":
       case "link_request":
+      case "handoff_request":
       case "feedback_request":
         this.sendTool(session, view, item);
         return;
       default: {
+        this.t3Health.itemType(item.type);
         this.sendTool(session, view, item);
         this.fetchFullItem(session, view, item);
       }
