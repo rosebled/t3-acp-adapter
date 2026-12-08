@@ -1,6 +1,6 @@
 /**
- * Tells T3 which of its file edits the user took back outside T3 (Reject in the T3 Code for
- * Devin extension, or /undo-edits), so the agent doesn't build on code that is gone. Each taken-back edit
+ * Tells T3 which of its file edits the user took back outside T3 (Reject in Lathe or the T3 Code
+ * for Devin extension, or /undo-edits), so the agent doesn't build on code that is gone. Each taken-back edit
  * is a small JSON note in a shared folder; the adapter attaches a thread's notes to the user's next
  * message as T3 `review-comment` context records, which T3 hands the agent with that message, and
  * then deletes them.
@@ -21,8 +21,8 @@ export interface RejectedNote {
   /** null when the edit created the file (rejecting it deleted the file). */
   readonly oldText: string | null;
   readonly newText: string;
-  /** How it was taken back. */
-  readonly source: "reject" | "undo-edits";
+  /** How it was taken back, or "restored" when the user undid a Reject T3 was already told about. */
+  readonly source: "reject" | "undo-edits" | "restored";
   /** 0-based first line of the agent's change, when known. */
   readonly line?: number;
   /** When it was taken back, ISO 8601. */
@@ -64,6 +64,60 @@ export async function recordRejected(
   }
 }
 
+/**
+ * Takes back notes of rejected edits the user put back (by undoing the Reject) before T3 was told,
+ * and returns the edits whose notes were already sent or being sent, which T3 needs to hear about.
+ */
+export async function withdrawRejected<Edit extends { path: string; oldText: string | null; newText: string }>(
+  threadId: string,
+  edits: ReadonlyArray<Edit>,
+  options: { folder?: string } = {},
+): Promise<Edit[]> {
+  const folder = options.folder ?? rejectedFolder();
+  let names: string[];
+  try {
+    names = await fs.readdir(folder);
+  } catch {
+    names = [];
+  }
+  const prefix = `${threadPrefix(threadId)}-`;
+  // Newest first, so undoing a Reject takes back the note that Reject wrote.
+  const candidates = names.filter((name) => name.startsWith(prefix) && name.endsWith(".json")).sort().reverse();
+  const unsent: Edit[] = [];
+  for (const edit of edits) {
+    let withdrawn = false;
+    for (const name of candidates) {
+      const file = path.join(folder, name);
+      let note: ReturnType<typeof parseNote>;
+      try {
+        note = parseNote(await fs.readFile(file, "utf8"));
+      } catch {
+        continue;
+      }
+      if (
+        typeof note === "string" ||
+        note.threadId !== threadId ||
+        note.source !== "reject" ||
+        note.path !== edit.path ||
+        note.oldText !== edit.oldText ||
+        note.newText !== edit.newText
+      ) {
+        continue;
+      }
+      try {
+        await fs.rm(file);
+      } catch {
+        continue; // claimed for sending meanwhile
+      }
+      candidates.splice(candidates.indexOf(name), 1);
+      withdrawn = true;
+      break;
+    }
+    if (!withdrawn) unsent.push(edit);
+  }
+  return unsent;
+}
+
 /** "invalid" for a file that isn't a note at all; "other" for one this adapter can't read (a newer format). */
 function parseNote(text: string): RejectedNote | "invalid" | "other" {
   let value: unknown;
@@ -79,7 +133,7 @@ function parseNote(text: string): RejectedNote | "invalid" | "other" {
   if (typeof note.threadId !== "string" || note.threadId.length === 0) return "invalid";
   if (typeof note.path !== "string" || note.path.length === 0 || typeof note.newText !== "string") return "invalid";
   if (note.oldText !== null && typeof note.oldText !== "string") return "invalid";
-  if (note.source !== "reject" && note.source !== "undo-edits") return "invalid";
+  if (note.source !== "reject" && note.source !== "undo-edits" && note.source !== "restored") return "invalid";
   if (typeof note.at !== "string") return "invalid";
   if (note.line !== undefined && (typeof note.line !== "number" || !Number.isInteger(note.line) || note.line < 0)) return "invalid";
   return note as unknown as RejectedNote;
@@ -157,6 +211,24 @@ export async function claimRejected(threadId: string, options: { folder?: string
   };
   await restore(kept);
   found.sort((left, right) => left.note.at.localeCompare(right.note.at) || left.file.localeCompare(right.file));
+  // A Reject the user undid while its note waited to be sent (say, with a queued message that was
+  // cancelled) cancels out: T3 hears of neither.
+  for (let index = found.length - 1; index >= 0; index -= 1) {
+    const restored = found[index]?.note;
+    if (restored?.source !== "restored") continue;
+    const rejected = found.findIndex(
+      (entry, before) =>
+        before < index &&
+        entry.note.source === "reject" &&
+        entry.note.path === restored.path &&
+        entry.note.oldText === restored.oldText &&
+        entry.note.newText === restored.newText,
+    );
+    if (rejected === -1) continue;
+    found.splice(index, 1);
+    found.splice(rejected, 1);
+    index -= 1;
+  }
   const sent = claimed.filter((entry) => done.includes(entry.file));
   let settled = false;
   return {
@@ -210,6 +282,11 @@ export function rejectedDiff(oldText: string | null, newText: string): string {
 }
 
 function comment(note: RejectedNote): string {
+  if (note.source === "restored") {
+    return note.oldText === null
+      ? "The user undid their rejection of this file you created, so it exists again with your text."
+      : "The user undid their rejection of this change of yours, so the file has your text again.";
+  }
   if (note.oldText === null) {
     return note.source === "reject"
       ? "The user rejected this file you created, so it was deleted. Don't assume it exists."
@@ -236,7 +313,7 @@ export function rejectedContext(
     return {
       version: 1,
       contextId: `rejected-${nonce}-${index}`,
-      label: `${note.oldText === null ? "Deleted" : "Rejected"}: ${clipLine(shown, 180)}`,
+      label: `${note.source === "restored" ? "Restored" : note.oldText === null ? "Deleted" : "Rejected"}: ${clipLine(shown, 180)}`,
       kind: "review-comment",
       sectionId: "rejected-edits",
       sectionTitle: "Edits the user took back",

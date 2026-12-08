@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 
-import { claimRejected, recordRejected, rejectedContext, rejectedDiff } from "../src/t3/rejected.js";
+import { claimRejected, recordRejected, rejectedContext, rejectedDiff, withdrawRejected } from "../src/t3/rejected.js";
 
 const note = (threadId: string, file: string) =>
   ({ threadId, path: file, oldText: "two", newText: "TWO", source: "reject", line: 1 }) as const;
@@ -91,4 +91,30 @@ test("rejected edits become review-comment records T3 accepts", () => {
   assert.notEqual(edited?.contextId, created?.contextId);
   assert.ok(String(long?.label).length <= 200 && !String(long?.label).includes("\n") && String(long?.label).startsWith("Rejected: …"));
   assert.equal(rejectedContext([], (filePath) => filePath), undefined);
+});
+
+test("undoing a Reject takes back its note if T3 wasn't told yet, and says which edits T3 was told about", async () => {
+  const folder = mkdtempSync(path.join(os.tmpdir(), "rejected-"));
+  const edit = (file: string) => ({ path: file, oldText: "two", newText: "TWO" });
+  await recordRejected([note("t-1", "/p/a.txt"), note("t-1", "/p/b.txt")], { folder });
+  await recordRejected([note("t-2", "/p/a.txt")], { folder });
+  const told = await withdrawRejected("t-1", [edit("/p/a.txt"), edit("/p/c.txt")], { folder });
+  assert.deepEqual(told, [edit("/p/c.txt")], "c.txt had no waiting note");
+  assert.deepEqual((await claimRejected("t-1", { folder })).notes.map((value) => value.path), ["/p/b.txt"]);
+  assert.equal((await claimRejected("t-2", { folder })).notes.length, 1, "another thread's note stays");
+});
+
+test("a Reject undone while its note waited with a message that wasn't sent cancels out", async () => {
+  const folder = mkdtempSync(path.join(os.tmpdir(), "rejected-"));
+  await recordRejected([note("t-1", "/p/a.txt")], { folder });
+  const queued = await claimRejected("t-1", { folder });
+  // Undone meanwhile: the note is out for sending, so a "restored" note is written.
+  const told = await withdrawRejected("t-1", [{ path: "/p/a.txt", oldText: "two", newText: "TWO" }], { folder });
+  assert.equal(told.length, 1);
+  await recordRejected([{ ...note("t-1", "/p/a.txt"), source: "restored" }], { folder });
+  await queued.release(); // the queued message was cancelled
+  const next = await claimRejected("t-1", { folder });
+  assert.deepEqual(next.notes, [], "T3 hears of neither");
+  await next.commit();
+  assert.deepEqual(readdirSync(folder), []);
 });

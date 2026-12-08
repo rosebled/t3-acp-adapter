@@ -56,7 +56,7 @@ import {
   type T3Provider,
 } from "./t3/models.js";
 import type { RpcStream } from "./t3/socket.js";
-import { claimRejected, recordRejected, rejectedContext, type ClaimedRejected } from "./t3/rejected.js";
+import { claimRejected, recordRejected, rejectedContext, withdrawRejected, type ClaimedRejected } from "./t3/rejected.js";
 import { fullyUndone, outcomeReason, undoEdits, undoKey } from "./t3/undo.js";
 
 type RunOutcome = "completed" | "failed" | "cancelled";
@@ -134,6 +134,30 @@ interface TurnView {
   /** Full-item fetches still in flight; awaited before the prompt returns. */
   readonly fetches: Set<Promise<void>>;
   readonly fetchedItems: Set<string>;
+}
+
+/** Lathe tells agents that set this in their capabilities' `_meta` which of their edits the user rejected. */
+const LATHE_EDIT_REJECTIONS = "lathe/edit_rejections";
+const LATHE_EDITS_REJECTED = "_lathe/edits_rejected";
+const LATHE_REJECT_UNDONE = "_lathe/reject_undone";
+
+interface LatheEditRejections {
+  sessionId: string;
+  edits: Array<{ path: string; oldText: string | null; newText: string; line?: number }>;
+}
+
+/** Lathe's edit rejection notifications; edits that don't read right are skipped. */
+function parseLatheEditRejections(params: unknown): LatheEditRejections {
+  if (!isObject(params) || typeof params.sessionId !== "string" || !Array.isArray(params.edits)) {
+    throw new acp.RequestError(-32602, "Edit rejections need a sessionId and edits.");
+  }
+  const edits = params.edits.flatMap((edit) => {
+    if (!isObject(edit) || typeof edit.path !== "string" || edit.path.length === 0 || typeof edit.newText !== "string") return [];
+    if (edit.oldText !== null && typeof edit.oldText !== "string") return [];
+    const line = typeof edit.line === "number" && Number.isInteger(edit.line) && edit.line >= 0 ? edit.line : undefined;
+    return [{ path: edit.path, oldText: edit.oldText as string | null, newText: edit.newText, ...(line === undefined ? {} : { line }) }];
+  });
+  return { sessionId: params.sessionId, edits };
 }
 
 const SET_TITLE_METHOD = "session/set_title" satisfies typeof acpUnstable.AGENT_METHODS.session_set_title;
@@ -617,6 +641,8 @@ export class T3AcpAgent {
   /** The launch update check for the adapter's own checkout. */
   private readonly updateCheck: UpdateChecker;
   private updateCheckDone: Promise<void> = Promise.resolve();
+  /** Lathe's review notifications, recorded in the order they arrived. */
+  private reviewNotes: Promise<void> = Promise.resolve();
   private readonly devinSetup: DevinSetup | undefined;
 
   constructor(private readonly options: AgentOptions = {}, client?: T3Api) {
@@ -657,6 +683,8 @@ export class T3AcpAgent {
     app.onRequest(SET_TITLE_METHOD, { parse: parseSetTitle }, (context) => this.setTitle(context.params));
     app.onRequest(acp.methods.agent.session.setConfigOption, (context) => this.setConfigOption(context.params));
     app.onNotification(acp.methods.agent.session.cancel, (context) => this.cancel(context.params));
+    app.onNotification(LATHE_EDITS_REJECTED, { parse: parseLatheEditRejections }, (context) => this.editsRejected(context.params));
+    app.onNotification(LATHE_REJECT_UNDONE, { parse: parseLatheEditRejections }, (context) => this.rejectUndone(context.params));
     this.devin.register(app);
     return app;
   }
@@ -700,10 +728,41 @@ export class T3AcpAgent {
         loadSession: true,
         promptCapabilities: { image: true, audio: false, embeddedContext: true },
         sessionCapabilities: { list: {}, resume: {}, close: {}, title: {} } as acp.SessionCapabilities,
-        ...(devinCapabilities === undefined ? {} : { _meta: devinCapabilities }),
+        _meta: { ...devinCapabilities, [LATHE_EDIT_REJECTIONS]: true },
       },
       agentInfo: { name: "t3-acp-adapter", version: "0.1.0" },
     };
+  }
+
+  /** Lathe's Reject took T3's edits back: T3 hears about it with the thread's next message. */
+  private editsRejected(params: LatheEditRejections): Promise<void> {
+    return this.inReviewOrder(params, async (threadId) => {
+      await recordRejected(params.edits.map((edit) => ({ threadId, ...edit, source: "reject" as const })));
+    });
+  }
+
+  /**
+   * The user undid a Reject in Lathe. Notes T3 hasn't been sent yet are dropped; for edits it was
+   * already told about, it hears with the next message that they're back.
+   */
+  private rejectUndone(params: LatheEditRejections): Promise<void> {
+    return this.inReviewOrder(params, async (threadId) => {
+      const told = await withdrawRejected(threadId, params.edits);
+      await recordRejected(told.map((edit) => ({ threadId, ...edit, source: "restored" as const })));
+    });
+  }
+
+  /** Handles Lathe's review notifications one at a time, so an undo finds the note its Reject wrote. */
+  private inReviewOrder(params: LatheEditRejections, record: (threadId: string) => Promise<void>): Promise<void> {
+    // A subagent's edits are its parent's to hear about: the user only messages the parent.
+    let session = this.sessions.get(params.sessionId);
+    while (session?.subagent !== undefined) session = session.subagent.parent;
+    const threadId = session?.threadId;
+    if (threadId === undefined || params.edits.length === 0) return Promise.resolve();
+    this.reviewNotes = this.reviewNotes
+      .then(() => record(threadId))
+      .catch((error: unknown) => warn(`can't record a review decision in the editor for T3: ${describeError(error)}`));
+    return this.reviewNotes;
   }
 
   private async newSession(params: acp.NewSessionRequest, client: acp.AgentContext): Promise<acp.NewSessionResponse> {
@@ -1530,6 +1589,8 @@ export class T3AcpAgent {
       if (threadId !== undefined) await Promise.race([this.waitForSnapshot(session, 10_000), active.outcomePromise]);
       // Edits the user took back outside T3 since the last message go along with this one.
       if (threadId !== undefined) {
+        // Lathe's review notifications that arrived before this message go with it.
+        await this.reviewNotes;
         rejected = await claimRejected(threadId).catch((error: unknown) => {
           warn(`can't read the rejected edits to tell T3 about: ${describeError(error)}`);
           return undefined;

@@ -10,7 +10,7 @@ import { T3AcpAgent, type T3Api } from "../src/agent.js";
 import type { GitRunner, UpdateCheckOptions } from "../src/update.js";
 import type { T3ProviderCatalog } from "../src/t3/commands.js";
 import type { ImageUpload } from "../src/t3/map.js";
-import { claimRejected, recordRejected } from "../src/t3/rejected.js";
+import { claimRejected, recordRejected, rejectedFolder } from "../src/t3/rejected.js";
 import { offerEdits, reviewFolder } from "../src/devin/review.js";
 import type { RpcStream } from "../src/t3/socket.js";
 
@@ -1043,6 +1043,47 @@ test("a message that couldn't be sent leaves its rejected-edit notes for the nex
   });
 });
 
+/** The thread's rejected-edit notes waiting for its next message, by source. */
+function waitingNotes(threadId: string): string[] {
+  const folder = rejectedFolder();
+  if (!existsSync(folder)) return [];
+  return readdirSync(folder)
+    .filter((name) => name.endsWith(".json"))
+    .map((name) => JSON.parse(readFileSync(path.join(folder, name), "utf8")) as { threadId: string; source: string })
+    .filter((note) => note.threadId === threadId)
+    .map((note) => note.source);
+}
+
+test("Lathe's Reject reaches T3 with the next message, unless the user undid it first", async () => {
+  const fake = new FakeT3();
+  await (await claimRejected(THREAD)).commit();
+  const file = path.join(fake.workspace, "a.txt");
+  const first = { path: file, oldText: "two\n", newText: "TWO\n", line: 1 };
+  const second = { path: file, oldText: "four\n", newText: "FOUR\n", line: 3 };
+  await withAgent(fake, async (context) => {
+    const sessionId = await newSession(context, fake);
+    await startThread(context, fake, sessionId);
+    fake.onDispatch = (id) => fake.emit({ type: "run.created", payload: { id: `run-${id}`, userMessageId: id, status: "completed" } });
+    const sentRecords = () => (fake.dispatched.at(-1)?.context as { records: Array<Record<string, unknown>> } | undefined)?.records ?? [];
+
+    // Right before the message, as when the user rejects and sends at once.
+    await context.notify("_lathe/edits_rejected", { sessionId, edits: [first, second] });
+    // Undone before T3 heard of it: T3 never does.
+    await context.notify("_lathe/reject_undone", { sessionId, edits: [second] });
+    await prompt(context, sessionId, "next");
+    assert.deepEqual(
+      sentRecords().map((record) => [record.label, record.rangeLabel]),
+      [["Rejected: a.txt", "line 2"]],
+    );
+
+    // Undone after T3 heard of it: the next message says it's back.
+    await context.notify("_lathe/reject_undone", { sessionId, edits: [first] });
+    await prompt(context, sessionId, "again");
+    assert.deepEqual(sentRecords().map((record) => record.label), ["Restored: a.txt"]);
+    assert.match(String(sentRecords()[0]?.text), /undid their rejection/);
+  });
+});
+
 test("a run that starts while a finished prompt still fetches output does not write into its waiting card", async () => {
   const fake = new FakeT3();
   let release: () => void = () => {};
@@ -1531,6 +1572,7 @@ test("the editor is told the adapter can list, load, resume and close sessions",
       assert.ok(response.agentCapabilities?.sessionCapabilities?.resume);
       assert.ok(response.agentCapabilities?.sessionCapabilities?.close);
       assert.ok((response.agentCapabilities?.sessionCapabilities as { title?: unknown } | undefined)?.title, "the editor may rename sessions");
+      assert.equal(response.agentCapabilities?._meta?.["lathe/edit_rejections"], true, "Lathe may say which edits were rejected");
     });
   } finally {
     agent.close();
@@ -2486,6 +2528,36 @@ test("a T3 subagent becomes an ACP subagent session that streams its own thread"
   );
 });
 
+test("a subagent's edits rejected in Lathe reach its parent thread with the next message", async () => {
+  const fake = new FakeT3();
+  fake.otherThreads.set(CHILD, {
+    runs: [{ id: "child-run", status: "running" }],
+    turnItems: [{ id: "child-u", type: "user_message", runId: "child-run", ordinal: 1, status: "completed", text: "Read the docs and report back." }],
+    thread: { id: CHILD, title: "Docs check" },
+  });
+  await (await claimRejected(THREAD)).commit();
+  await withAgent(
+    fake,
+    async (context, editor) => {
+      const sessionId = await newSession(context, fake);
+      runOnDispatch(fake, "run-1", () => {
+        fake.item("run-1", subagentItem("running"));
+        fake.item("run-1", subagentItem("completed", { result: "All good." }));
+        fake.emit({ type: "run.updated", payload: { id: "run-1", status: "completed" } });
+      });
+      await prompt(context, sessionId, "delegate it");
+      await waitFor(() => updatesFor(editor, sessionId).some((update) => update.sessionUpdate === "subagent_update"));
+      const edit = { path: path.join(fake.workspace, "docs.md"), oldText: "old\n", newText: "new\n", line: 0 };
+      await context.notify("_lathe/edits_rejected", { sessionId: CHILD, edits: [edit] });
+      fake.onDispatch = (id) => fake.emit({ type: "run.created", payload: { id: `run-${id}`, userMessageId: id, status: "completed" } });
+      await prompt(context, sessionId, "next");
+      const sent = fake.dispatched.at(-1)?.context as { records: Array<Record<string, unknown>> } | undefined;
+      assert.deepEqual(sent?.records.map((record) => record.label), ["Rejected: docs.md"]);
+    },
+    { subagents: true },
+  );
+});
+
 test("without ACP subagent support a T3 subagent is a plain card with its result", async () => {
   const fake = new FakeT3();
   await withAgent(fake, async (context, editor) => {
@@ -3423,7 +3495,7 @@ test("revert is offered only to editors that send Devin's revert flag", async ()
   const fake = new FakeT3();
   await withAgent(fake, async (context) => {
     const response = await context.request(acp.methods.agent.initialize, { protocolVersion: 1, clientCapabilities: {} });
-    assert.equal(response.agentCapabilities?._meta, undefined);
+    assert.deepEqual(Object.keys(response.agentCapabilities?._meta ?? {}).filter((key) => key.startsWith("cognition.ai/")), []);
     const sessionId = await newSession(context, fake);
     await assert.rejects(context.request("_cognition.ai/revert/listSteps", { sessionId }), /not found/i);
   });
