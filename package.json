@@ -19,7 +19,8 @@
     "build": "npm run compile && node dist/scripts/devin-setup.js --auto",
     "devin-setup": "npm run compile && node dist/scripts/devin-setup.js",
     "test": "npm run compile && node --test dist/test/*.test.js",
-    "smoke": "npm run compile && node dist/scripts/smoke.js"
+    "smoke": "npm run compile && node dist/scripts/smoke.js",
+    "check-t3": "npm run compile && node dist/scripts/check-t3.js"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "^2.12.1"
