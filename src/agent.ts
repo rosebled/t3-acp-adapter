@@ -140,6 +140,8 @@ interface TurnView {
 const LATHE_EDIT_REJECTIONS = "lathe/edit_rejections";
 const LATHE_EDITS_REJECTED = "_lathe/edits_rejected";
 const LATHE_REJECT_UNDONE = "_lathe/reject_undone";
+/** Lathe leaves the user's saved menu picks unused for agents that set this, so sessions start on T3's defaults. */
+const LATHE_SKIP_SAVED_DEFAULTS = "lathe/skip_saved_defaults";
 
 interface LatheEditRejections {
   sessionId: string;
@@ -728,7 +730,12 @@ export class T3AcpAgent {
         loadSession: true,
         promptCapabilities: { image: true, audio: false, embeddedContext: true },
         sessionCapabilities: { list: {}, resume: {}, close: {}, title: {} } as acp.SessionCapabilities,
-        _meta: { ...devinCapabilities, [LATHE_EDIT_REJECTIONS]: true },
+        _meta: {
+          ...devinCapabilities,
+          [LATHE_EDIT_REJECTIONS]: true,
+          // Older Lathe and Zed replay saved picks anyway; applyConfigOption ignores those.
+          ...(this.ignoreReplayedChoicesMs > 0 ? { [LATHE_SKIP_SAVED_DEFAULTS]: true } : {}),
+        },
       },
       agentInfo: { name: "t3-acp-adapter", version: "0.1.0" },
     };

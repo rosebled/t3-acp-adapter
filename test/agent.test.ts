@@ -1573,6 +1573,7 @@ test("the editor is told the adapter can list, load, resume and close sessions",
       assert.ok(response.agentCapabilities?.sessionCapabilities?.close);
       assert.ok((response.agentCapabilities?.sessionCapabilities as { title?: unknown } | undefined)?.title, "the editor may rename sessions");
       assert.equal(response.agentCapabilities?._meta?.["lathe/edit_rejections"], true, "Lathe may say which edits were rejected");
+      assert.equal(response.agentCapabilities?._meta?.["lathe/skip_saved_defaults"], true, "Lathe needn't replay saved picks");
     });
   } finally {
     agent.close();
@@ -3238,6 +3239,8 @@ test("the agent tells the editor it accepts images", async () => {
     await app.connectWith(agent.app(), async (context) => {
       const result = await context.request(acp.methods.agent.initialize, { protocolVersion: 1, clientCapabilities: {} });
       assert.equal(result.agentCapabilities?.promptCapabilities?.image, true);
+      // --keep-editor-choices: the editor's saved picks are wanted.
+      assert.equal(result.agentCapabilities?._meta?.["lathe/skip_saved_defaults"], undefined);
     });
   } finally {
     agent.close();
