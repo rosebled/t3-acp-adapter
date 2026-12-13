@@ -106,8 +106,13 @@ export class SessionCursors {
     return this.invalid.has(cursorId) ? undefined : this.entries.get(cursorId);
   }
 
-  isInvalid(cursorId: string): boolean {
-    return this.invalid.has(cursorId);
+  /**
+   * Whether an id may name a cursor of this session: one announced and still valid, or, where this
+   * process has announced nothing at its position, one an earlier process may have announced.
+   */
+  mayName(cursorId: string, runId: string | undefined): boolean {
+    if (this.invalid.has(cursorId)) return false;
+    return this.entries.has(cursorId) || (this.issued.get(runId ?? "") ?? 0) === 0;
   }
 
   /**
@@ -124,9 +129,11 @@ export class SessionCursors {
   ): CursorEntry | null {
     const key = runId ?? "";
     if (this.current.has(key)) return null;
-    const count = this.issued.get(key) ?? 0;
+    // Never an id given out or refused before, even one only an earlier process announced.
+    let count = this.issued.get(key) ?? 0;
+    let id = cursorIdFor(runId, count);
+    while (this.invalid.has(id) || this.entries.has(id)) id = cursorIdFor(runId, ++count);
     this.issued.set(key, count + 1);
-    const id = `${PREFIX}${runId ?? START}${count === 0 ? "" : `:${count}`}`;
     const entry: CursorEntry = { id, runId, userMessageId, anchor, anchorOwned, ...capabilities };
     this.entries.set(id, entry);
     this.current.set(key, id);
@@ -147,11 +154,18 @@ export class SessionCursors {
    * position and those of the removed runs. Returns the removed runs' cursors whose anchor survives,
    * which must be cleared with a `cursor_update`, and the new newest entity.
    */
-  rewound(keptRunId: string | undefined, removedRunIds: ReadonlySet<string>, newEnd: AnchorEntity | undefined): CursorEntry[] {
+  rewound(
+    keptRunId: string | undefined,
+    removedRunIds: ReadonlySet<string>,
+    removedEntities: readonly AnchorEntity[],
+    newEnd: AnchorEntity | undefined,
+  ): CursorEntry[] {
     const outliving: CursorEntry[] = [];
     for (const entry of [...this.entries.values()]) {
       if (entry.runId !== undefined && removedRunIds.has(entry.runId)) {
-        if (!entry.anchorOwned) outliving.push(entry);
+        // A cursor anchored to an entity the cut removed goes with it, without an update.
+        const anchor = anchorEntity(entry.anchor);
+        if (!entry.anchorOwned && !removedEntities.some((removed) => anchor !== undefined && sameEntity(removed, anchor))) outliving.push(entry);
         this.invalidate(entry.id);
       }
     }
@@ -161,6 +175,20 @@ export class SessionCursors {
     this.entitiesSinceCursor = 0;
     return outliving;
   }
+}
+
+function cursorIdFor(runId: string | undefined, count: number): string {
+  return `${PREFIX}${runId ?? START}${count === 0 ? "" : `:${count}`}`;
+}
+
+/** The entity an anchor points at. */
+function anchorEntity(anchor: acpUnstable.CursorAnchor): AnchorEntity | undefined {
+  const value = anchor as { type?: unknown; messageId?: unknown; toolCallId?: unknown };
+  if (value.type === "tool_call") return typeof value.toolCallId === "string" ? { type: "tool_call", toolCallId: value.toolCallId } : undefined;
+  if ((value.type === "user_message" || value.type === "agent_message" || value.type === "agent_thought") && typeof value.messageId === "string") {
+    return { type: value.type, messageId: value.messageId } as AnchorEntity;
+  }
+  return undefined;
 }
 
 function sameEntity(left: AnchorEntity, right: AnchorEntity | undefined): boolean {

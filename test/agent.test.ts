@@ -3674,6 +3674,62 @@ test("a rewind made in T3 cuts the editor's copy at the cursor after the last ru
   );
 });
 
+test("after a resume, a rewind offers the position under an id it hasn't given out, which then rewinds", async () => {
+  const fake = new FakeT3();
+  revertableThread(fake);
+  await withAgent(
+    fake,
+    async (context, editor) => {
+      await context.request(acp.methods.agent.session.resume, { sessionId: "t-rev", cwd: fake.workspace });
+      assert.equal(cursorEvents(editor, "t-rev").length, 0, "a resume announces no cursors");
+      await rewind(context, "t-rev", "t3:run-1");
+      assert.deepEqual(cursorEvents(editor, "t-rev").map((event) => [event.sessionUpdate, event.cursorId]), [
+        ["session_rewound", "t3:run-1"],
+        ["cursor_update", "t3:run-1:1"],
+      ]);
+      assert.deepEqual(await rewind(context, "t-rev", "t3:run-1:1"), {});
+      await assert.rejects(rewind(context, "t-rev", "t3:run-1"), rejectsWith(-32602));
+    },
+    { cursors: "rewind" },
+  );
+});
+
+test("cursor ids never announced at a position, and the start of a session without a thread, are refused", async () => {
+  const fake = new FakeT3();
+  revertableThread(fake);
+  await withAgent(
+    fake,
+    async (context) => {
+      await loadRevertThread(context, fake);
+      await assert.rejects(rewind(context, "t-rev", "t3:run-1:99"), rejectsWith(-32602));
+      await assert.rejects(fork(context, fake, "t-rev", "t3:run-2:7"), rejectsWith(-32602));
+      const sessionId = await newSession(context, fake);
+      await assert.rejects(rewind(context, sessionId, "t3:start"), rejectsWith(-32602));
+    },
+    { cursors: "rewind" },
+  );
+});
+
+test("a rewind made in T3 whose runs report in apart is cut once, through every run it removed", async () => {
+  const fake = new FakeT3();
+  revertableThread(fake);
+  await withAgent(
+    fake,
+    async (context, editor) => {
+      await loadRevertThread(context, fake);
+      for (const run of fake.projection.runs as Array<Record<string, unknown>>) if ((run.ordinal as number) > 1) run.status = "rolled_back";
+      fake.emit({ type: "run.updated", payload: { id: "run-3", userMessageId: "msg-3", status: "rolled_back" } });
+      await waitFor(() => cursorEvents(editor, "t-rev").at(-1)?.cursorId === "t3:run-1:1");
+      fake.emit({ type: "run.updated", payload: { id: "run-2", userMessageId: "msg-2", status: "rolled_back" } });
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      const rewound = cursorEvents(editor, "t-rev").filter((event) => event.sessionUpdate === "session_rewound");
+      assert.deepEqual(rewound, [{ sessionUpdate: "session_rewound", cursorId: "t3:run-1" }]);
+      await assert.rejects(rewind(context, "t-rev", "t3:run-2"), rejectsWith(-32602));
+    },
+    { cursors: "rewind" },
+  );
+});
+
 test("a fork copies the thread through the cursor's run, or the last run without one, into a session that is open at once", async () => {
   const fake = new FakeT3();
   revertableThread(fake);
