@@ -180,34 +180,51 @@ function block(text: string, start: string, end: string, what: string): string {
 }
 
 /**
+ * The text of the union an exported const holds, and the indent of its closing line: either
+ * `export const X = Schema.Union([` itself, or `export const X = factory(...)` where the function
+ * `factory` returns `Schema.Union([`. Anything else means T3 reorganized it, and the check stops.
+ */
+function unionOf(text: string, name: string): { body: string; indent: string } {
+  const direct = `export const ${name} = Schema.Union([`;
+  if (text.includes(direct)) return { body: block(text, direct, "\n]);", "T3's contract"), indent: "" };
+  const factory = new RegExp(`^export const ${name} = (\\w+)\\(`, "m").exec(text)?.[1];
+  if (factory === undefined) throw new Error(`can't find \`${direct}\` or a function building it in T3's contract; it may have been reorganized`);
+  const fn = block(text, `function ${factory}`, "\n}\n", "T3's contract");
+  const opening = /^( +)return Schema\.Union\(\[$/m.exec(fn);
+  if (opening === null) throw new Error(`\`${factory}\`, which builds ${name}, doesn't return \`Schema.Union([\`; T3 may have reorganized it`);
+  return { body: block(fn, opening[0], `\n${opening[1]}]);`, "T3's contract"), indent: opening[1]! };
+}
+
+/**
  * The `type` literals of a union's members: each member's own `type` (indented one level inside
  * it, not a nested struct's), or the `type` of the `...XFields` const it spreads. A member with
  * neither means T3 reformatted the file, and the check stops rather than miss it.
  */
-function memberTypes(text: string, union: string): Set<string> {
-  const body = block(text, union, "\n]);", "T3's contract");
-  const own = (chunk: string, indent: string): string[] => {
+function memberTypes(text: string, name: string): Set<string> {
+  const { body, indent } = unionOf(text, name);
+  const pad = indent.length;
+  const own = (chunk: string, at: number): string[] => {
     const names: string[] = [];
-    for (const match of chunk.matchAll(new RegExp(`^${indent}type:\\s*Schema\\.Literal\\(\\s*"([^"]+)"`, "gm"))) names.push(match[1]!);
-    for (const list of chunk.matchAll(new RegExp(`^${indent}type:\\s*Schema\\.Literals\\(\\s*\\[([^\\]]*)\\]`, "gm"))) {
-      for (const name of list[1]!.matchAll(/"([^"]+)"/g)) names.push(name[1]!);
+    for (const match of chunk.matchAll(new RegExp(`^ {${at}}type:\\s*Schema\\.Literal\\(\\s*"([^"]+)"`, "gm"))) names.push(match[1]!);
+    for (const list of chunk.matchAll(new RegExp(`^ {${at}}type:\\s*Schema\\.Literals\\(\\s*\\[([^\\]]*)\\]`, "gm"))) {
+      for (const literal of list[1]!.matchAll(/"([^"]+)"/g)) names.push(literal[1]!);
     }
     return names;
   };
   const types = new Set<string>();
-  const members = body.split(/^ {2}Schema\.Struct\(\{$/m).slice(1);
-  if (members.length === 0) throw new Error(`\`${union}\` has no members the check can read; T3 may have reformatted it`);
+  const members = body.split(new RegExp(`^ {${pad + 2}}Schema\\.Struct\\(\\{$`, "m")).slice(1);
+  if (members.length === 0) throw new Error(`\`${name}\` has no members the check can read; T3 may have reformatted it`);
   for (const member of members) {
-    let names = own(member, " {4}");
+    let names = own(member, pad + 4);
     if (names.length === 0) {
-      for (const spread of member.matchAll(/^ {4}\.\.\.(\w+Fields),/gm)) {
-        names = names.concat(own(block(text, `const ${spread[1]} = {`, "\n}", "T3's contract"), " {2}"));
+      for (const spread of member.matchAll(new RegExp(`^ {${pad + 4}}\\.\\.\\.(\\w+Fields),`, "gm"))) {
+        names = names.concat(own(block(text, `const ${spread[1]} = {`, "\n}", "T3's contract"), 2));
       }
     }
     if (names.length === 0) {
-      throw new Error(`a member of \`${union}\` has a type the check can't read; T3 may have reformatted it:\n${member.slice(0, 200)}`);
+      throw new Error(`a member of \`${name}\` has a type the check can't read; T3 may have reformatted it:\n${member.slice(0, 200)}`);
     }
-    for (const name of names) types.add(name);
+    for (const literal of names) types.add(literal);
   }
   return types;
 }
@@ -267,8 +284,8 @@ function main(): number {
 
   // 1. The known-name lists in src/t3/health.ts.
   const lists: Array<[string, ReadonlySet<string>, Set<string>, string]> = [
-    ["event types", KNOWN_T3_EVENT_TYPES, memberTypes(contract, "export const OrchestrationV2DomainEvent = Schema.Union(["), "add to KNOWN_T3_EVENT_TYPES (no adapter change needed unless the editor should show it)"],
-    ["turn item types", KNOWN_T3_ITEM_TYPES, memberTypes(contract, "export const OrchestrationV2TurnItem = Schema.Union(["), "handle in agent.ts handleTurnItem / map.ts describeToolItem, then add to KNOWN_T3_ITEM_TYPES"],
+    ["event types", KNOWN_T3_EVENT_TYPES, memberTypes(contract, "OrchestrationV2DomainEvent"), "add to KNOWN_T3_EVENT_TYPES (no adapter change needed unless the editor should show it)"],
+    ["turn item types", KNOWN_T3_ITEM_TYPES, memberTypes(contract, "OrchestrationV2TurnItem"), "handle in agent.ts handleTurnItem / map.ts describeToolItem, then add to KNOWN_T3_ITEM_TYPES"],
     ["run statuses", KNOWN_T3_RUN_STATUSES, literals(contract, "export const OrchestrationV2RunStatus = Schema.Literals(["), "decide in agent.ts terminalOutcome whether it ends a prompt, then add to KNOWN_T3_RUN_STATUSES"],
   ];
   for (const [label, known, inT3, todo] of lists) {
