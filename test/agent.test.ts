@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -10,8 +10,7 @@ import { T3AcpAgent, type T3Api } from "../src/agent.js";
 import type { GitRunner, UpdateCheckOptions } from "../src/update.js";
 import type { T3ProviderCatalog } from "../src/t3/commands.js";
 import type { ImageUpload } from "../src/t3/map.js";
-import { claimRejected, recordRejected, rejectedFolder } from "../src/t3/rejected.js";
-import { offerEdits, reviewFolder } from "../src/devin/review.js";
+import { claimRejected, recordRejected } from "../src/t3/rejected.js";
 import type { RpcStream } from "../src/t3/socket.js";
 
 const THREAD = "thread-1";
@@ -271,8 +270,6 @@ interface Editor {
   formAnswer: (request: acp.CreateElicitationRequest, signal: AbortSignal) => acp.CreateElicitationResponse | Promise<acp.CreateElicitationResponse>;
   /** Forms the adapter took back before they were answered. */
   formsWithdrawn: number;
-  /** Devin extension notifications (revert steps, history rewound), in order with `updates`. */
-  readonly extensions: Array<{ method: string; params: Record<string, unknown>; afterUpdates: number }>;
 }
 
 async function withAgent(
@@ -284,22 +281,16 @@ async function withAgent(
     titleSettleMs?: number;
     subagents?: boolean;
     forms?: boolean;
-    devin?: boolean;
-    devinSubagents?: boolean;
-    /** Devin's `clientCapabilities._meta`, when a test needs its own shape. */
-    devinMeta?: Record<string, unknown>;
     clientVersion?: string;
-    devinHealth?: { configDir?: string; appDir?: string | null };
     /** Injected so tests never reach the network or the real checkout; disabled by default. */
     updateCheck?: UpdateCheckOptions;
   } = {},
 ): Promise<void> {
-  const { subagents, forms, devin, devinSubagents, devinMeta, clientVersion, devinHealth, updateCheck, ...agentOptions } = options;
+  const { subagents, forms, clientVersion, updateCheck, ...agentOptions } = options;
   const agent = new T3AcpAgent(
     {
       ignoreReplayedChoicesMs: 0,
       rollbackPollMs: 5,
-      ...(devinHealth === undefined ? {} : { devinHealth }),
       updateCheck: updateCheck ?? { disabled: true },
       ...agentOptions,
     },
@@ -315,14 +306,8 @@ async function withAgent(
     forms: [],
     formsWithdrawn: 0,
     formAnswer: () => ({ action: "cancel" }),
-    extensions: [],
   };
   const app = acp.client({ name: "test-editor" });
-  for (const method of ["_cognition.ai/revert/stepsUpdated", "_cognition.ai/revert/historyRewound"]) {
-    app.onNotification(method, { parse: (params: unknown) => params as Record<string, unknown> }, (context) => {
-      editor.extensions.push({ method, params: context.params, afterUpdates: editor.updates.length });
-    });
-  }
   app.onNotification(acp.methods.client.session.update, (context) => {
     const update = context.params.update;
     if (update.sessionUpdate === "available_commands_update") editor.menus.push(update);
@@ -347,15 +332,10 @@ async function withAgent(
     await app.connectWith(agent.app(), async (context) => {
       await context.request(acp.methods.agent.initialize, {
         protocolVersion: 1,
-        clientInfo: { name: "test-editor", version: clientVersion ?? "3.16.16" },
+        clientInfo: { name: "test-editor", version: clientVersion ?? "1.0.0" },
         clientCapabilities: {
           ...(subagents === true ? { subagents: {} } : {}),
           ...(forms === true ? { elicitation: { form: {} } } : {}),
-          ...(devinMeta !== undefined
-            ? { _meta: devinMeta }
-            : devin === true || devinSubagents === true
-              ? { _meta: { ...(devin === true ? { "cognition.ai/revert": true } : {}), ...(devinSubagents === true ? { "cognition.ai/subagentSupport": true } : {}) } }
-              : {}),
         },
       });
       await body(context, editor, agent);
@@ -1042,17 +1022,6 @@ test("a message that couldn't be sent leaves its rejected-edit notes for the nex
     assert.equal(sent?.records[0]?.filePath, "a.txt");
   });
 });
-
-/** The thread's rejected-edit notes waiting for its next message, by source. */
-function waitingNotes(threadId: string): string[] {
-  const folder = rejectedFolder();
-  if (!existsSync(folder)) return [];
-  return readdirSync(folder)
-    .filter((name) => name.endsWith(".json"))
-    .map((name) => JSON.parse(readFileSync(path.join(folder, name), "utf8")) as { threadId: string; source: string })
-    .filter((note) => note.threadId === threadId)
-    .map((note) => note.source);
-}
 
 test("Lathe's Reject reaches T3 with the next message, unless the user undid it first", async () => {
   const fake = new FakeT3();
@@ -1745,22 +1714,6 @@ test("renaming a session in the editor renames its T3 thread, and T3's echo isn'
     const infos = editor.updates.filter((update) => update.sessionUpdate === "session_info_update");
     assert.deepEqual(infos, [{ sessionUpdate: "session_info_update", title: "Renamed in T3" }]);
   });
-});
-
-test("Devin's own Rename request renames the T3 thread the same way", async () => {
-  const fake = new FakeT3();
-  await withAgent(
-    fake,
-    async (context) => {
-      const sessionId = await newSession(context, fake);
-      await startThread(context, fake, sessionId);
-      const rename = (method: string, params: unknown) => (context.request as unknown as (method: string, params: unknown) => Promise<unknown>)(method, params);
-      await rename("_cognition.ai/session/rename", { sessionId, title: " Devin   name " });
-      assert.deepEqual(fake.threadCommands, [{ type: "title", threadId: THREAD, title: "Devin name" }]);
-      await assert.rejects(rename("_cognition.ai/session/rename", { sessionId }), (error: { code?: number }) => error.code === -32602);
-    },
-    { devin: true },
-  );
 });
 
 test("a session renamed before its first prompt creates its T3 thread with that name, kept from T3's titling", async () => {
@@ -2679,181 +2632,6 @@ test("closing a session ends its subagent sessions", async () => {
   );
 });
 
-function devinMetaOf(update: acp.SessionUpdate): Record<string, unknown> {
-  return ((update as { _meta?: Record<string, unknown> })._meta ?? {}) as Record<string, unknown>;
-}
-
-test("in Devin a T3 subagent is an inline block on the parent's session holding its thread's updates", async () => {
-  const fake = new FakeT3();
-  fake.otherThreads.set(CHILD, {
-    runs: [{ id: "child-run", status: "running" }],
-    turnItems: [
-      { id: "child-u", type: "user_message", runId: "child-run", ordinal: 1, status: "completed", text: "Read the docs and report back." },
-      { id: "child-a", type: "assistant_message", runId: "child-run", ordinal: 2, status: "running", text: "Reading." },
-    ],
-    thread: { id: CHILD, title: "Docs check" },
-  });
-  await withAgent(
-    fake,
-    async (context, editor) => {
-      const sessionId = await newSession(context, fake);
-      let finishParent: () => void = () => {};
-      runOnDispatch(fake, "run-1", () => {
-        fake.item("run-1", subagentItem("running"));
-        finishParent = () => {
-          fake.item("run-1", subagentItem("completed", { result: "All good." }));
-          fake.emit({ type: "run.updated", payload: { id: "run-1", status: "completed" } });
-        };
-      });
-      const reply = prompt(context, sessionId, "delegate it");
-      const inBlock = (update: acp.SessionUpdate) => devinMetaOf(update)["cognition.ai/subagent_context"] !== undefined;
-      await waitFor(() => updatesFor(editor, sessionId).some((update) => update.sessionUpdate === "agent_message_chunk" && inBlock(update)));
-
-      assert.equal(editor.notifications.some((notification) => notification.sessionId === CHILD), false, "nothing goes to a session Devin doesn't know");
-      const updates = updatesFor(editor, sessionId);
-      const opened = updates.find((update) => update.sessionUpdate === "tool_call");
-      assert.deepEqual(devinMetaOf(opened!)["cognition.ai/subagent_started"], {
-        agentId: CHILD,
-        title: "Check the docs",
-        task: "Read the docs and report back.",
-        depth: 0,
-        isBackground: false,
-      });
-      const childText = updates.find((update) => update.sessionUpdate === "agent_message_chunk" && inBlock(update))!;
-      assert.deepEqual(devinMetaOf(childText)["cognition.ai/subagent_context"], { parentAgentId: CHILD });
-      assert.ok(updates.indexOf(opened!) < updates.indexOf(childText), "the block opens before its contents");
-      for (const kind of ["subagent_update", "session_message", "session_info_update"]) {
-        assert.equal(updates.some((update) => update.sessionUpdate === kind), false, kind);
-      }
-      assert.equal(updates.some((update) => update.sessionUpdate === "user_message_chunk" && inBlock(update)), false, "the task isn't repeated as a user message");
-
-      finishParent();
-      assert.equal((await reply).stopReason, "end_turn");
-      const ended = updatesFor(editor, sessionId).filter((update) => devinMetaOf(update)["cognition.ai/subagent_completed"] !== undefined);
-      assert.equal(ended.length, 1);
-      assert.deepEqual(devinMetaOf(ended[0]!)["cognition.ai/subagent_completed"], { agentId: CHILD, success: true, summary: "All good.", depth: 0 });
-    },
-    { devinSubagents: true },
-  );
-});
-
-test("Devin's Stop on a subagent block stops the T3 task, and the adapter offers Stop only to Devin", async () => {
-  const fake = new FakeT3();
-  fake.otherThreads.set(CHILD, { runs: [{ id: "child-run", status: "running" }], turnItems: [] });
-  await withAgent(
-    fake,
-    async (context) => {
-      const sessionId = await newSession(context, fake);
-      await startThread(context, fake, sessionId);
-      fake.item("run-phone", subagentItem("running"));
-      await waitFor(() => fake.subscribedThreads.includes(CHILD));
-      await assert.rejects(context.request("_cognition.ai/subagent/cancel", { sessionId, agentId: "nope" }), /No such subagent/);
-      await assert.rejects(context.request("_cognition.ai/subagent/cancel", { sessionId: "other-session", agentId: CHILD }), /No such subagent/);
-      await context.request("_cognition.ai/subagent/cancel", { sessionId, agentId: CHILD });
-      await waitFor(() => fake.stoppedSubagents.length === 1 && fake.interrupted.length === 1);
-      assert.deepEqual(fake.stoppedSubagents, [{ threadId: THREAD, runId: "run-phone", subagentId: "node:task-1" }]);
-      assert.deepEqual(fake.interrupted, [{ threadId: CHILD, runId: "child-run" }]);
-    },
-    { devinSubagents: true },
-  );
-  const native = new FakeT3();
-  native.otherThreads.set(CHILD, { runs: [{ id: "child-run", status: "running" }], turnItems: [] });
-  await withAgent(
-    native,
-    async (context) => {
-      const sessionId = await newSession(context, native);
-      await startThread(context, native, sessionId);
-      native.item("run-phone", subagentItem("running", { origin: "provider_native", driver: "codex" }));
-      await waitFor(() => native.subscribedThreads.includes(CHILD));
-      await assert.rejects(context.request("_cognition.ai/subagent/cancel", { sessionId, agentId: CHILD }), /can't stop/);
-      assert.equal(native.stoppedSubagents.length, 0);
-    },
-    { devinSubagents: true },
-  );
-});
-
-test("an approval inside a Devin subagent block is asked on the parent's session, tagged with the block", async () => {
-  const fake = new FakeT3();
-  fake.otherThreads.set(CHILD, { runs: [{ id: "child-run", status: "running" }], turnItems: [] });
-  await withAgent(
-    fake,
-    async (context, editor) => {
-      const sessionId = await newSession(context, fake);
-      await startThread(context, fake, sessionId);
-      fake.item("run-phone", subagentItem("running"));
-      await waitFor(() => fake.subscriptions.some((subscription) => subscription.threadId === CHILD));
-      await new Promise((resolve) => setTimeout(resolve, 10));
-      fake.emitTo(CHILD, {
-        type: "turn-item.updated",
-        runId: "child-run",
-        payload: { id: "approval-c", type: "approval_request", runId: "child-run", status: "pending", requestId: "req-c", requestKind: "command", prompt: "Allow ls?" },
-      });
-      await waitFor(() => fake.responses.length === 1);
-      assert.equal(editor.permissionRequests[0]?.sessionId, sessionId);
-      assert.deepEqual((editor.permissionRequests[0]?.toolCall._meta as Record<string, unknown>)["cognition.ai/subagent_context"], { parentAgentId: CHILD });
-      assert.deepEqual(fake.responseThreads, [CHILD]);
-    },
-    { devinSubagents: true },
-  );
-});
-
-test("a nested subagent's Devin block sits inside its parent's block", async () => {
-  const fake = new FakeT3();
-  const GRANDCHILD = "thread:subagent:grandchild-1";
-  fake.otherThreads.set(CHILD, {
-    runs: [{ id: "child-run", status: "running" }],
-    turnItems: [{ ...subagentItem("running", { id: "nested-item", subagentId: "node:nested", childThreadId: GRANDCHILD, title: "Nested" }), runId: "child-run", ordinal: 1 }],
-  });
-  fake.otherThreads.set(GRANDCHILD, { runs: [{ id: "g-run", status: "running" }], turnItems: [{ id: "g-a", type: "assistant_message", runId: "g-run", ordinal: 1, status: "running", text: "Deep." }] });
-  await withAgent(
-    fake,
-    async (context, editor) => {
-      const sessionId = await newSession(context, fake);
-      await startThread(context, fake, sessionId);
-      fake.item("run-phone", subagentItem("running"));
-      await waitFor(() => updatesFor(editor, sessionId).some((update) => update.sessionUpdate === "agent_message_chunk"));
-      const updates = updatesFor(editor, sessionId);
-      const nested = updates.find((update) => (devinMetaOf(update)["cognition.ai/subagent_started"] as { agentId?: string } | undefined)?.agentId === GRANDCHILD)!;
-      assert.deepEqual(devinMetaOf(nested)["cognition.ai/subagent_context"], { parentAgentId: CHILD });
-      assert.equal((devinMetaOf(nested)["cognition.ai/subagent_started"] as { depth: number }).depth, 1);
-      const deep = updates.find((update) => update.sessionUpdate === "agent_message_chunk")!;
-      assert.deepEqual(devinMetaOf(deep)["cognition.ai/subagent_context"], { parentAgentId: GRANDCHILD });
-    },
-    { devinSubagents: true },
-  );
-});
-
-for (const mode of ["devin", "acp"] as const) {
-  test(`a subagent that finishes after the editor's turn ended still shows as finished (${mode})`, async () => {
-    const fake = new FakeT3();
-    fake.otherThreads.set(CHILD, { runs: [{ id: "child-run", status: "running" }], turnItems: [] });
-    await withAgent(
-      fake,
-      async (context, editor) => {
-        const sessionId = await newSession(context, fake);
-        runOnDispatch(fake, "run-1", () => {
-          fake.item("run-1", subagentItem("running"));
-          fake.emit({ type: "run.updated", payload: { id: "run-1", status: "completed" } });
-        });
-        assert.equal((await prompt(context, sessionId, "delegate it")).stopReason, "end_turn");
-        await waitFor(() => fake.subscribedThreads.includes(CHILD));
-        fake.item("run-1", subagentItem("completed", { result: "Done late." }));
-        if (mode === "devin") {
-          await waitFor(() => updatesFor(editor, sessionId).some((update) => devinMetaOf(update)["cognition.ai/subagent_completed"] !== undefined));
-          const ended = updatesFor(editor, sessionId).find((update) => devinMetaOf(update)["cognition.ai/subagent_completed"] !== undefined)!;
-          assert.deepEqual(devinMetaOf(ended)["cognition.ai/subagent_completed"], { agentId: CHILD, success: true, summary: "Done late.", depth: 0 });
-        } else {
-          await waitFor(() =>
-            updatesFor(editor, sessionId).some((update) => update.sessionUpdate === "subagent_update" && isFinished((update as acp.SubagentUpdate).state)),
-          );
-        }
-        assert.equal(editor.updates.filter((update) => update.sessionUpdate === "tool_call" && !String(update.toolCallId).startsWith("subagent:")).length, 0, "no stray cards");
-      },
-      mode === "devin" ? { devinSubagents: true } : { subagents: true },
-    );
-  });
-}
-
 test("other items that name a child thread are not taken for subagents", async () => {
   const fake = new FakeT3();
   fake.otherThreads.set(CHILD, { runs: [], turnItems: [] });
@@ -3490,169 +3268,6 @@ function revertableThread(fake: FakeT3): void {
   };
 }
 
-async function loadDevinThread(context: acp.ClientContext, fake: FakeT3): Promise<void> {
-  await context.request(acp.methods.agent.session.load, { sessionId: "t-rev", cwd: fake.workspace, mcpServers: [] });
-}
-
-test("revert is offered only to editors that send Devin's revert flag", async () => {
-  const fake = new FakeT3();
-  await withAgent(fake, async (context) => {
-    const response = await context.request(acp.methods.agent.initialize, { protocolVersion: 1, clientCapabilities: {} });
-    assert.deepEqual(Object.keys(response.agentCapabilities?._meta ?? {}).filter((key) => key.startsWith("cognition.ai/")), []);
-    const sessionId = await newSession(context, fake);
-    await assert.rejects(context.request("_cognition.ai/revert/listSteps", { sessionId }), /not found/i);
-  });
-  await withAgent(
-    fake,
-    async (context) => {
-      const response = await context.request(acp.methods.agent.initialize, { protocolVersion: 1, clientCapabilities: { _meta: { "cognition.ai/revert": true } } });
-      assert.equal(response.agentCapabilities?._meta?.["cognition.ai/revert"], true);
-      assert.equal(response.agentCapabilities?._meta?.["cognition.ai/revertHistoryRewound"], true);
-      assert.equal(response.agentCapabilities?._meta?.["cognition.ai/sessionRename"], true);
-      assert.equal(response.agentCapabilities?._meta?.["cognition.ai/subagentControl"], undefined, "no Stop button without Devin's subagent blocks");
-      const both = await context.request(acp.methods.agent.initialize, {
-        protocolVersion: 1,
-        clientCapabilities: { _meta: { "cognition.ai/revert": true, "cognition.ai/subagentSupport": true } },
-      });
-      assert.equal(both.agentCapabilities?._meta?.["cognition.ai/subagentControl"], true);
-      assert.equal(both.agentCapabilities?._meta?.["cognition.ai/revert"], true);
-    },
-    { devin: true },
-  );
-});
-
-test("Devin's revert steps follow T3's checkpoints, and replayed messages carry their ids", async () => {
-  const fake = new FakeT3();
-  revertableThread(fake);
-  await withAgent(
-    fake,
-    async (context, editor) => {
-      await loadDevinThread(context, fake);
-      const users = editor.updates.filter((update) => update.sessionUpdate === "user_message_chunk");
-      assert.deepEqual(
-        users.map((update) => update._meta?.["cognition.ai/clientMessageId"]),
-        ["msg-1", "msg-2", "msg-3"],
-      );
-      // Reopened history keeps T3's own times, which Devin shows on each message.
-      assert.deepEqual(
-        users.map((update) => update._meta?.["cognition.ai/timestamp"]),
-        ["2026-12-01T10:00:00.000Z", "2026-12-02T10:00:00.000Z", "2026-12-03T10:00:00.000Z"],
-      );
-      const listed = (await context.request("_cognition.ai/revert/listSteps", { sessionId: "t-rev" })) as { steps: Array<Record<string, unknown>> };
-      assert.deepEqual(listed.steps, [
-        { stepId: "msg-1", stepNumber: 0, kind: "prompt", userMessageId: "msg-1", revertTargetNodeId: 0, forkTargetNodeId: 1, summary: "ask 1" },
-        { stepId: "msg-2", stepNumber: 1, kind: "prompt", userMessageId: "msg-2", revertTargetNodeId: 1, forkTargetNodeId: 2, summary: "ask 2" },
-        { stepId: "msg-3", stepNumber: 2, kind: "prompt", userMessageId: "msg-3", revertTargetNodeId: 2, forkTargetNodeId: 3, summary: "ask 3" },
-      ]);
-      // The steps are also pushed once the history is in.
-      await waitFor(() => editor.extensions.some((entry) => entry.method === "_cognition.ai/revert/stepsUpdated"));
-    },
-    { devin: true },
-  );
-});
-
-test("a Devin prompt keeps its message id in T3", async () => {
-  const fake = new FakeT3();
-  await withAgent(
-    fake,
-    async (context) => {
-      const sessionId = await newSession(context, fake);
-      runOnDispatch(fake, "run-1", () => fake.emit({ type: "run.updated", payload: { id: "run-1", status: "completed" } }));
-      await context.request(acp.methods.agent.session.prompt, {
-        sessionId,
-        prompt: [{ type: "text", text: "hi" }],
-        _meta: { "cognition.ai/clientMessageId": "devin-msg-1" },
-      });
-      assert.equal(fake.dispatched[0]?.messageId, "devin-msg-1");
-    },
-    { devin: true },
-  );
-});
-
-test("Devin's revert preview lists the files a rewind puts back, or warns when only the conversation can go back", async () => {
-  const fake = new FakeT3();
-  revertableThread(fake);
-  await withAgent(
-    fake,
-    async (context) => {
-      await loadDevinThread(context, fake);
-      const toStart = (await context.request("_cognition.ai/revert/preview", { sessionId: "t-rev", userMessageId: "msg-1" })) as Record<string, unknown>;
-      assert.deepEqual(toStart, {
-        fileActions: [
-          // Added by a rewound run, so the rewind deletes it; the repository scope's x.ts isn't the thread's.
-          { path: "a.ts", kind: { type: "delete" }, diffStats: { insertions: 1, deletions: 0 } },
-          { path: "b.ts", kind: { type: "restore", originalContent: "" }, diffStats: { insertions: 1, deletions: 1 } },
-        ],
-        conflicts: [],
-        irreversibleWarnings: [],
-      });
-      const toMissing = (await context.request("_cognition.ai/revert/preview", { sessionId: "t-rev", userMessageId: "msg-3" })) as Record<string, unknown>;
-      assert.deepEqual(toMissing.fileActions, []);
-      assert.equal((toMissing.irreversibleWarnings as unknown[]).length, 1);
-      await assert.rejects(context.request("_cognition.ai/revert/preview", { sessionId: "t-rev", userMessageId: "nope" }), /can't rewind/);
-    },
-    { devin: true },
-  );
-});
-
-test("Devin's revert rewinds T3 to before the message, then cuts the editor's history", async () => {
-  const fake = new FakeT3();
-  revertableThread(fake);
-  await withAgent(
-    fake,
-    async (context, editor) => {
-      await loadDevinThread(context, fake);
-      const result = (await context.request("_cognition.ai/revert/execute", { sessionId: "t-rev", userMessageId: "msg-2" })) as Record<string, unknown>;
-      assert.deepEqual(fake.rollbacks.map(({ threadId, scopeId, checkpointId, restoreFiles }) => ({ threadId, scopeId, checkpointId, restoreFiles })), [
-        { threadId: "t-rev", scopeId: "root", checkpointId: "cp-1", restoreFiles: true },
-      ]);
-      assert.deepEqual(result, { forkedSessionId: "t-rev", outcomes: [{ path: "b.ts", status: "success" }, { path: "a.ts", status: "success" }] });
-      const rewound = editor.extensions.find((entry) => entry.method === "_cognition.ai/revert/historyRewound");
-      assert.deepEqual(rewound?.params, { sessionId: "t-rev", revertTargetNodeId: 1, firstRemovedUserMessageId: "msg-2" });
-
-      // Unticking "Apply these reverts" rewinds only the conversation.
-      await context.request("_cognition.ai/revert/execute", { sessionId: "t-rev", userMessageId: "msg-1", skipFileUndo: true });
-      assert.equal(fake.rollbacks[1]?.checkpointId, "cp-0");
-      assert.equal(fake.rollbacks[1]?.restoreFiles, false);
-    },
-    { devin: true },
-  );
-});
-
-test("a rewind T3 refuses fails Devin's revert with T3's reason", async () => {
-  const fake = new FakeT3();
-  revertableThread(fake);
-  fake.onRollback = ({ commandId }) => {
-    fake.projection.thread = { id: "t-rev", rollbackFailure: { requestId: commandId, message: "Snapshot is gone." } };
-  };
-  await withAgent(
-    fake,
-    async (context, editor) => {
-      await loadDevinThread(context, fake);
-      await assert.rejects(context.request("_cognition.ai/revert/execute", { sessionId: "t-rev", userMessageId: "msg-2" }), /Snapshot is gone/);
-      assert.equal(editor.extensions.some((entry) => entry.method === "_cognition.ai/revert/historyRewound"), false);
-    },
-    { devin: true },
-  );
-});
-
-test("Devin's fork copies the thread up to the message into a new T3 thread", async () => {
-  const fake = new FakeT3();
-  revertableThread(fake);
-  await withAgent(
-    fake,
-    async (context) => {
-      await loadDevinThread(context, fake);
-      const result = (await context.request("_cognition.ai/revert/forkFromStep", { sessionId: "t-rev", userMessageId: "msg-3" })) as { forkedSessionId: string };
-      assert.equal(fake.forks.length, 1);
-      assert.deepEqual({ ...fake.forks[0] }, { sourceThreadId: "t-rev", targetThreadId: result.forkedSessionId, runId: "run-2", title: "Rewind me fork" });
-      assert.ok(fake.shellThreads.some((thread) => thread.id === result.forkedSessionId), "the fork is listed before Devin opens it");
-      await assert.rejects(context.request("_cognition.ai/revert/forkFromStep", { sessionId: "t-rev", userMessageId: "msg-1" }), /first message/);
-    },
-    { devin: true },
-  );
-});
-
 /** Agent edits in runs 1-3 of the revertable thread, with the files as they are now on disk. */
 function agentEdits(fake: FakeT3): { notes: string; created: string; edited: string } {
   const notes = path.join(fake.workspace, "notes.txt");
@@ -3676,480 +3291,13 @@ function agentEdits(fake: FakeT3): { notes: string; created: string; edited: str
   return { notes, created, edited };
 }
 
-test("where T3 can't restore files, Devin's revert takes back the agent's own edits instead", async () => {
-  const fake = new FakeT3();
-  revertableThread(fake);
-  // A thread in the shared project folder: T3 never restores files there.
-  fake.projection.thread = { id: "t-rev", worktreePath: null };
-  const { notes, created, edited } = agentEdits(fake);
-  await withAgent(
-    fake,
-    async (context) => {
-      await loadDevinThread(context, fake);
-      const preview = (await context.request("_cognition.ai/revert/preview", { sessionId: "t-rev", userMessageId: "msg-2" })) as Record<string, unknown>;
-      assert.deepEqual(preview.fileActions, [
-        { path: "notes.txt", kind: { type: "restore", originalContent: "" } },
-        { path: "new.txt", kind: { type: "delete" } },
-      ]);
-      const warnings = (preview.irreversibleWarnings as Array<{ description: string }>).map((warning) => warning.description);
-      assert.match(warnings[0]!, /^Changes made by commands the agent ran stay: T3 restores files only for a thread with its own worktree, so only the agent's own edits are taken back/);
-      assert.match(warnings[1]!, /^edited\.txt stays as it is: the agent's change was edited since/);
-      assert.equal(readFileSync(notes, "utf8"), "alpha\nbeta\ngamma\n", "a preview changes nothing");
-
-      const result = (await context.request("_cognition.ai/revert/execute", { sessionId: "t-rev", userMessageId: "msg-2" })) as Record<string, unknown>;
-      assert.equal(fake.rollbacks[0]?.restoreFiles, false);
-      assert.deepEqual(result.outcomes, [
-        { path: "notes.txt", status: "success" },
-        { path: "edited.txt", status: "skipped", reason: "the agent's change was edited since" },
-        { path: "new.txt", status: "success" },
-      ]);
-      assert.equal(readFileSync(notes, "utf8"), "alpha\nbeta\n");
-      assert.equal(existsSync(created), false);
-      assert.equal(readFileSync(edited, "utf8"), "x = 3\n");
-    },
-    { devin: true },
-  );
-
-  // Unticking "Apply these reverts" leaves every file alone.
-  const untouched = new FakeT3();
-  revertableThread(untouched);
-  untouched.projection.thread = { id: "t-rev", worktreePath: null };
-  const files = agentEdits(untouched);
-  await withAgent(
-    untouched,
-    async (context) => {
-      await loadDevinThread(context, untouched);
-      const result = (await context.request("_cognition.ai/revert/execute", { sessionId: "t-rev", userMessageId: "msg-2", skipFileUndo: true })) as Record<string, unknown>;
-      assert.deepEqual(result.outcomes, []);
-      assert.equal(readFileSync(files.notes, "utf8"), "alpha\nbeta\ngamma\n");
-      assert.equal(existsSync(files.created), true);
-    },
-    { devin: true },
-  );
-});
-
-test("when T3 refuses a file restore the check didn't foresee, Devin's revert takes back the agent's edits", async () => {
-  const shared = new FakeT3();
-  revertableThread(shared);
-  const { notes, created } = agentEdits(shared);
-  const api = shared.api() as unknown as Record<string, unknown>;
-  const rollback = api.rollbackThread as (threadId: string, scopeId: string, checkpointId: string, restoreFiles: boolean) => Promise<string>;
-  api.rollbackThread = async (threadId: string, scopeId: string, checkpointId: string, restoreFiles: boolean) => {
-    if (restoreFiles) throw new Error("File restore requires an isolated worktree. This workspace may contain changes from another thread.");
-    return rollback(threadId, scopeId, checkpointId, restoreFiles);
-  };
-  shared.api = () => api as unknown as T3Api;
-  await withAgent(
-    shared,
-    async (context) => {
-      await loadDevinThread(context, shared);
-      const result = (await context.request("_cognition.ai/revert/execute", { sessionId: "t-rev", userMessageId: "msg-2" })) as { outcomes: Array<{ status: string }> };
-      assert.deepEqual(shared.rollbacks.map((entry) => entry.restoreFiles), [false]);
-      assert.deepEqual(result.outcomes.map((outcome) => outcome.status), ["success", "skipped", "success"]);
-      assert.equal(readFileSync(notes, "utf8"), "alpha\nbeta\n");
-      assert.equal(existsSync(created), false);
-    },
-    { devin: true },
-  );
-});
-
-test("Devin's revert preview predicts T3's refusal when another thread works in an overlapping folder", async () => {
-  const fake = new FakeT3();
-  revertableThread(fake);
-  const worktree = path.join(fake.workspace, "repo");
-  mkdirSync(worktree);
-  fake.projection.thread = { id: "t-rev", worktreePath: worktree };
-  fake.shellThreads.push(
-    // This thread's idle subagent and side chat in the same folder don't count, nor does another project's thread.
-    shellThread("sub", { worktreePath: worktree, activeRunId: null, lineage: { parentThreadId: "t-rev", relationshipToParent: "subagent" } }),
-    shellThread("side", { worktreePath: worktree, activeRunId: null, lineage: { parentThreadId: "t-rev", sideChat: true } }),
-    shellThread("elsewhere", { worktreePath: path.join(os.tmpdir(), "somewhere-else") }),
-    shellThread("gone", { deletedAt: "2026-12-01T00:00:00.000Z" }),
-    // Like T3, a folder that no longer exists, and a sibling whose name only starts the same, don't overlap.
-    shellThread("vanished", { worktreePath: path.join(worktree, "removed") }),
-    shellThread("sibling", { worktreePath: `${worktree}-2` }),
-  );
-  mkdirSync(`${worktree}-2`);
-  await withAgent(
-    fake,
-    async (context) => {
-      await loadDevinThread(context, fake);
-      const isolated = (await context.request("_cognition.ai/revert/preview", { sessionId: "t-rev", userMessageId: "msg-1" })) as Record<string, unknown>;
-      assert.equal((isolated.fileActions as unknown[]).length, 2);
-
-      // A thread in a folder inside this one, or at the project's root holding it: T3 would refuse the restore.
-      mkdirSync(path.join(worktree, "inner"));
-      fake.shellThreads.push(shellThread("inner", { worktreePath: path.join(worktree, "inner") }));
-      const inner = (await context.request("_cognition.ai/revert/preview", { sessionId: "t-rev", userMessageId: "msg-1" })) as Record<string, unknown>;
-      assert.deepEqual(inner.fileActions, []);
-      fake.shellThreads.pop();
-      fake.shellThreads.push(shellThread("at-root"));
-      const shared = (await context.request("_cognition.ai/revert/preview", { sessionId: "t-rev", userMessageId: "msg-1" })) as Record<string, unknown>;
-      assert.deepEqual(shared.fileActions, []);
-      assert.match(String((shared.irreversibleWarnings as Array<{ description: string }>)[0]?.description), /another thread works in/);
-      await context.request("_cognition.ai/revert/execute", { sessionId: "t-rev", userMessageId: "msg-2" });
-      assert.equal(fake.rollbacks[0]?.restoreFiles, false);
-    },
-    { devin: true },
-  );
-});
-
-test("Devin's revert names steps by node id per action, survives a dropped check, and holds prompts meanwhile", async () => {
-  const fake = new FakeT3();
-  revertableThread(fake);
-  let checks = 0;
-  // T3 applies the rewind only after the dropped check below.
-  const apply = fake.onRollback;
-  fake.onRollback = () => {};
-  const api = fake.api() as unknown as Record<string, unknown>;
-  const read = api.threadProjection as (threadId: string, fields: ReadonlyArray<string>) => Promise<unknown>;
-  let release: () => void = () => {};
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  api.threadProjection = async (threadId: string, fields: ReadonlyArray<string>) => {
-    // The rewind's own checks: the first is held, the second fails like a dropped socket.
-    if (fields.length === 1 && fake.rollbacks.length > 0) {
-      checks += 1;
-      if (checks === 1) await gate;
-      if (checks === 2) {
-        apply({ checkpointId: "cp-1", commandId: "rollback-1" });
-        throw new Error("socket closed");
-      }
-    }
-    return read(threadId, fields);
-  };
-  fake.api = () => api as unknown as T3Api;
-  await withAgent(
-    fake,
-    async (context) => {
-      await loadDevinThread(context, fake);
-      const forked = (await context.request("_cognition.ai/revert/forkFromStep", { sessionId: "t-rev", targetNodeId: 2 })) as { forkedSessionId: string };
-      assert.equal(fake.forks[0]?.runId, "run-1", "fork node 2 is msg-2's run");
-      assert.ok(forked.forkedSessionId);
-      // revertTargetNodeId of msg-2 is 1 (its turn count); fork node ids are run ordinals.
-      const rewinding = context.request("_cognition.ai/revert/execute", { sessionId: "t-rev", targetNodeId: 1 });
-      await waitFor(() => checks === 1);
-      await assert.rejects(prompt(context, "t-rev", "too soon"), /being rewound/);
-      release();
-      await rewinding;
-      assert.equal(fake.rollbacks[0]?.checkpointId, "cp-1", "node 1 is msg-2's revert target, not msg-1's run");
-      assert.ok(checks >= 3, "the failed check was retried");
-    },
-    { devin: true },
-  );
-});
-
-test("a message whose continuation still runs isn't offered for revert", async () => {
-  const { revertSteps } = await import("../src/devin/steps.js");
-  const checkpoints = [
-    { id: "cp-0", scopeId: "root", runId: null, appRunOrdinal: null, ordinalWithinScope: 0, status: "ready", files: [] },
-    { id: "cp-1", scopeId: "root", runId: "run-1", appRunOrdinal: 1, ordinalWithinScope: 1, status: "ready", files: [] },
-  ];
-  const runs = [
-    { id: "run-1", ordinal: 1, userMessageId: "msg-1", status: "completed" },
-    { id: "run-2", ordinal: 2, userMessageId: "msg-1", status: "running" },
-  ];
-  assert.deepEqual(revertSteps({ runs, checkpoints, checkpointScopes: [] }), []);
-});
-
-test("a replayed image-only message still carries Devin's id and time", async () => {
-  const fake = new FakeT3();
-  revertableThread(fake);
-  fake.images.set("img-1", "aGk=");
-  fake.turnItems[0] = { ...fake.turnItems[0], text: "", attachments: [{ type: "image", id: "img-1", name: "a.png", mimeType: "image/png" }] };
-  await withAgent(
-    fake,
-    async (context, editor) => {
-      await loadDevinThread(context, fake);
-      const image = editor.updates.find((update) => update.sessionUpdate === "user_message_chunk" && update.content.type === "image");
-      assert.equal(image?._meta?.["cognition.ai/clientMessageId"], "msg-1");
-      assert.equal(image?._meta?.["cognition.ai/timestamp"], "2026-12-01T10:00:00.000Z");
-    },
-    { devin: true },
-  );
-});
-
 function agentText(editor: Editor): string {
   return editor.updates
     .flatMap((update) => (update.sessionUpdate === "agent_message_chunk" && update.content.type === "text" ? [update.content.text] : []))
     .join("");
 }
 
-test("/undo-edits takes back one turn's file edits at a time, newest first, without asking T3", async () => {
-  const fake = new FakeT3();
-  revertableThread(fake);
-  fake.projection.thread = { id: "t-rev", worktreePath: null };
-  const { notes, created } = agentEdits(fake);
-  await withAgent(fake, async (context, editor) => {
-    await loadDevinThread(context, fake);
-    const undo = async () => {
-      editor.updates.length = 0;
-      assert.deepEqual(await prompt(context, "t-rev", "/undo-edits"), { stopReason: "end_turn" });
-      return agentText(editor);
-    };
-    // Run 3 created new.txt; its failed edit changed nothing.
-    const first = await undo();
-    assert.match(first, /^Undid T3's file edits from the turn for \u201cask 3\u201d:\n- new\.txt: deleted \(T3 created it\)\n/);
-    assert.equal(existsSync(created), false);
-    assert.equal(readFileSync(notes, "utf8"), "alpha\nbeta\ngamma\n");
-
-    const second = await undo();
-    assert.match(second, /\u201cask 2\u201d:\n- notes\.txt: undone\n- edited\.txt: left as it is, because the agent's change was edited since\n/);
-    assert.equal(readFileSync(notes, "utf8"), "alpha\nbeta\n");
-
-    await undo();
-    assert.equal(readFileSync(notes, "utf8"), "alpha\n");
-    assert.match(await undo(), /^Nothing to undo/);
-    assert.deepEqual(fake.dispatched, [], "T3 never sees the command");
-    assert.equal(editor.menus[0]?.availableCommands[0]?.name, "undo-edits");
-  });
-});
-
-test("the next message tells T3 which edits /undo-edits took back, once", async () => {
-  const fake = new FakeT3();
-  revertableThread(fake);
-  fake.projection.thread = { id: "t-rev", worktreePath: null };
-  agentEdits(fake);
-  // Earlier tests leave notes for this thread id behind.
-  await (await claimRejected("t-rev")).commit();
-  await withAgent(fake, async (context) => {
-    await loadDevinThread(context, fake);
-    await prompt(context, "t-rev", "/undo-edits");
-    fake.onDispatch = (id) => fake.emit({ type: "run.created", payload: { id: `run-${id}`, userMessageId: id, status: "completed" } });
-    await prompt(context, "t-rev", "go on");
-    const sent = fake.dispatched.at(-1)?.context as { version: number; records: Array<Record<string, unknown>> } | undefined;
-    assert.equal(sent?.version, 1);
-    assert.equal(sent?.records.length, 1);
-    assert.equal(sent?.records[0]?.kind, "review-comment");
-    assert.equal(sent?.records[0]?.filePath, "new.txt");
-    assert.equal(sent?.records[0]?.rangeLabel, "whole file");
-    assert.match(String(sent?.records[0]?.text), /undid this file you created/);
-    await prompt(context, "t-rev", "and again");
-    assert.equal(fake.dispatched.at(-1)?.context, undefined, "each note goes to T3 once");
-  });
-});
-
-test("Devin's revert skips edits /undo-edits already took back, and leaves whole a file with an edit T3 kept no text of", async () => {
-  const fake = new FakeT3();
-  revertableThread(fake);
-  fake.projection.thread = { id: "t-rev", worktreePath: null };
-  const { notes, created, edited } = agentEdits(fake);
-  writeFileSync(edited, "x = 2\n");
-  await withAgent(
-    fake,
-    async (context) => {
-      await loadDevinThread(context, fake);
-      await prompt(context, "t-rev", "/undo-edits");
-      await prompt(context, "t-rev", "/undo-edits");
-      assert.equal(readFileSync(notes, "utf8"), "alpha\nbeta\n");
-      const result = (await context.request("_cognition.ai/revert/execute", { sessionId: "t-rev", userMessageId: "msg-1" })) as Record<string, unknown>;
-      assert.deepEqual(result.outcomes, [{ path: "notes.txt", status: "success" }]);
-      assert.equal(readFileSync(notes, "utf8"), "alpha\n");
-      assert.equal(existsSync(created), false);
-      assert.equal(readFileSync(edited, "utf8"), "x = 1\n");
-    },
-    { devin: true },
-  );
-
-  const partial = new FakeT3();
-  revertableThread(partial);
-  partial.projection.thread = { id: "t-rev", worktreePath: null };
-  const files = agentEdits(partial);
-  // T3 kept no text for run 2's edit of notes.txt.
-  partial.fullItems.set("e2", { type: "file_change", status: "completed", id: "e2", runId: "run-2", ordinal: 20, fileName: files.notes });
-  await withAgent(
-    partial,
-    async (context) => {
-      await loadDevinThread(context, partial);
-      const result = (await context.request("_cognition.ai/revert/execute", { sessionId: "t-rev", userMessageId: "msg-1" })) as { outcomes: Array<{ path: string; status: string }> };
-      assert.deepEqual(
-        result.outcomes.filter((outcome) => outcome.path === "notes.txt"),
-        [{ path: "notes.txt", status: "skipped", reason: "T3 didn't keep the text of an edit to it" }],
-      );
-      assert.equal(readFileSync(files.notes, "utf8"), "alpha\nbeta\ngamma\n");
-    },
-    { devin: true },
-  );
-});
-
-test("an edit /undo-edits had to leave is still reported, and still guards its file, when Devin reverts", async () => {
-  const fake = new FakeT3();
-  revertableThread(fake);
-  fake.projection.thread = { id: "t-rev", worktreePath: null };
-  const { notes } = agentEdits(fake);
-  // T3 kept no text for run 2's edit of notes.txt.
-  fake.fullItems.set("e2", { type: "file_change", status: "completed", id: "e2", runId: "run-2", ordinal: 20, fileName: notes });
-  await withAgent(
-    fake,
-    async (context, editor) => {
-      await loadDevinThread(context, fake);
-      await prompt(context, "t-rev", "/undo-edits");
-      editor.updates.length = 0;
-      await prompt(context, "t-rev", "/undo-edits");
-      assert.match(agentText(editor), /notes\.txt: left as it is, because T3 didn't keep the text/);
-      const result = (await context.request("_cognition.ai/revert/execute", { sessionId: "t-rev", userMessageId: "msg-1" })) as { outcomes: Array<{ path: string }> };
-      assert.deepEqual(
-        result.outcomes.filter((outcome) => outcome.path === "notes.txt"),
-        [{ path: "notes.txt", status: "skipped", reason: "T3 didn't keep the text of an edit to it" }],
-      );
-      assert.equal(readFileSync(notes, "utf8"), "alpha\nbeta\ngamma\n");
-    },
-    { devin: true },
-  );
-});
-
-test("after /undo-edits takes back only one file of a two-file edit, Devin's revert still undoes that file's earlier edits", async () => {
-  const fake = new FakeT3();
-  revertableThread(fake);
-  fake.projection.thread = { id: "t-rev", worktreePath: null };
-  const { notes, edited } = agentEdits(fake);
-  // Run 2's edits to notes.txt and edited.txt arrive as one item with a two-file diff.
-  const twoFiles =
-    "--- a/notes.txt\n+++ b/notes.txt\n@@ -1,2 +1,3 @@\n alpha\n beta\n+gamma\n" + "--- a/edited.txt\n+++ b/edited.txt\n@@ -1,1 +1,1 @@\n-x = 1\n+x = 2\n";
-  fake.fullItems.set("e2", { type: "file_change", status: "completed", id: "e2", runId: "run-2", ordinal: 20, fileName: notes, changes: [{ path: notes }, { path: edited }], diffStr: twoFiles });
-  fake.fullItems.set("e3", { type: "file_change", status: "completed", id: "e3", runId: "run-2", ordinal: 21, fileName: edited, oldStr: "x = 2", newStr: "x = 2" });
-  await withAgent(
-    fake,
-    async (context, editor) => {
-      await loadDevinThread(context, fake);
-      await prompt(context, "t-rev", "/undo-edits");
-      editor.updates.length = 0;
-      await prompt(context, "t-rev", "/undo-edits");
-      assert.match(agentText(editor), /- notes\.txt: undone\n- edited\.txt: left as it is/);
-      assert.equal(readFileSync(notes, "utf8"), "alpha\nbeta\n");
-      const result = (await context.request("_cognition.ai/revert/execute", { sessionId: "t-rev", userMessageId: "msg-1" })) as { outcomes: Array<{ path: string; status: string }> };
-      assert.deepEqual(
-        result.outcomes.map((outcome) => [outcome.path, outcome.status]),
-        [["notes.txt", "success"], ["edited.txt", "skipped"]],
-      );
-      assert.equal(readFileSync(notes, "utf8"), "alpha\n");
-    },
-    { devin: true },
-  );
-});
-
-test("a file a T3 edit names but kept no text for is left whole on Devin's revert", async () => {
-  const fake = new FakeT3();
-  revertableThread(fake);
-  fake.projection.thread = { id: "t-rev", worktreePath: null };
-  const { notes, edited } = agentEdits(fake);
-  writeFileSync(edited, "x = 2\n");
-  // Run 2's edit names both files, but its diff covers only notes.txt.
-  fake.fullItems.set("e2", {
-    type: "file_change", status: "completed", id: "e2", runId: "run-2", ordinal: 20, fileName: notes,
-    changes: [{ path: notes }, { path: edited }],
-    diffStr: "--- a/notes.txt\n+++ b/notes.txt\n@@ -1,2 +1,3 @@\n alpha\n beta\n+gamma\n",
-  });
-  await withAgent(
-    fake,
-    async (context) => {
-      await loadDevinThread(context, fake);
-      const result = (await context.request("_cognition.ai/revert/execute", { sessionId: "t-rev", userMessageId: "msg-1" })) as { outcomes: Array<{ path: string; status: string }> };
-      assert.deepEqual(
-        result.outcomes.filter((outcome) => outcome.path === "edited.txt").map((outcome) => outcome.status),
-        ["skipped"],
-      );
-      assert.equal(readFileSync(edited, "utf8"), "x = 2\n");
-    },
-    { devin: true },
-  );
-});
-
-test("/undo-edits withdraws from Devin's edit review only the edits it put back", async () => {
-  const fake = new FakeT3();
-  revertableThread(fake);
-  fake.projection.thread = { id: "t-rev", worktreePath: null };
-  const { notes, edited } = agentEdits(fake);
-  const previous = process.env.XDG_CONFIG_HOME;
-  process.env.XDG_CONFIG_HOME = mkdtempSync(path.join(os.tmpdir(), "review-config-"));
-  try {
-    const folder = reviewFolder();
-    mkdirSync(folder, { recursive: true });
-    await offerEdits("t-rev", "e2", [{ path: notes, oldText: "alpha\nbeta", newText: "alpha\nbeta\ngamma", wholeLines: true }]);
-    await offerEdits("t-rev", "e3", [{ path: edited, oldText: "x = 1", newText: "x = 2", wholeLines: false }]);
-    await withAgent(
-      fake,
-      async (context) => {
-        await loadDevinThread(context, fake);
-        await prompt(context, "t-rev", "/undo-edits");
-        await prompt(context, "t-rev", "/undo-edits");
-        await new Promise((resolve) => setTimeout(resolve, 50));
-        // notes.txt was undone; edited.txt was changed since, so its edit stays up for review.
-        const left = readdirSync(folder).map((name) => JSON.parse(readFileSync(path.join(folder, name), "utf8")).itemId);
-        assert.deepEqual(left, ["e3"]);
-      },
-      { devin: true },
-    );
-  } finally {
-    if (previous === undefined) delete process.env.XDG_CONFIG_HOME;
-    else process.env.XDG_CONFIG_HOME = previous;
-  }
-});
-
-test("/undo-edits waits for T3 to finish its run", async () => {
-  const fake = new FakeT3();
-  revertableThread(fake);
-  const { notes } = agentEdits(fake);
-  fake.runs.push({ id: "run-4", ordinal: 4, userMessageId: "msg-4", status: "running" });
-  await withAgent(fake, async (context, editor) => {
-    await loadDevinThread(context, fake);
-    await prompt(context, "t-rev", "/undo-edits");
-    assert.match(agentText(editor), /still working/);
-    assert.equal(readFileSync(notes, "utf8"), "alpha\nbeta\ngamma\n");
-  });
-});
-
-test("Devin missing its revert flag hears once, in the chat, before the prompt's other updates", async () => {
-  const fake = new FakeT3();
-  const configDir = mkdtempSync(path.join(os.tmpdir(), "t3-acp-devin-health-"));
-  await withAgent(
-    fake,
-    async (context, editor) => {
-      const sessionId = await newSession(context, fake);
-      const completeRun = (runId: string) => {
-        fake.onDispatch = (messageId) => fake.emit({ type: "run.created", payload: { id: runId, userMessageId: messageId, status: "completed" } });
-      };
-      // A prompt that is turned down doesn't use the notice up.
-      await assert.rejects(prompt(context, sessionId, "   "));
-      assert.equal(updatesFor(editor, sessionId).filter((update) => JSON.stringify(update).includes("T3 adapter:")).length, 0);
-
-      completeRun("run-notice-1");
-      await prompt(context, sessionId, "hello");
-
-      const updates = updatesFor(editor, sessionId);
-      assert.equal(updates[0]?.sessionUpdate, "agent_message_chunk", "the notice goes first");
-      const text = (updates[0] as { content: { text: string } }).content.text;
-      assert.match(text, /^⚠️ T3 adapter: Revert and Fork from a message is off because Devin stopped sending `cognition\.ai\/revert`\./);
-      assert.match(text, /\n\n$/, "a blank line keeps the reply from running into it");
-
-      // Once only: the next prompt carries no notice.
-      completeRun("run-notice-2");
-      await prompt(context, sessionId, "again");
-      const noticeChunks = updatesFor(editor, sessionId).filter((update) => JSON.stringify(update).includes("T3 adapter:"));
-      assert.equal(noticeChunks.length, 1);
-    },
-    { devinMeta: { "cognition.ai/subagentSupport": true }, devinHealth: { configDir, appDir: null } },
-  );
-});
-
-test("a non-Devin client gets no Devin health notice and no health files", async () => {
-  const fake = new FakeT3();
-  const configDir = mkdtempSync(path.join(os.tmpdir(), "t3-acp-devin-health-"));
-  await withAgent(
-    fake,
-    async (context, editor) => {
-      const sessionId = await newSession(context, fake);
-      fake.onDispatch = (messageId) => fake.emit({ type: "run.created", payload: { id: "run-plain", userMessageId: messageId, status: "completed" } });
-      await prompt(context, sessionId, "hello");
-      assert.equal(updatesFor(editor, sessionId).some((update) => JSON.stringify(update).includes("T3 adapter:")), false);
-      assert.equal(existsSync(path.join(configDir, "t3-acp-adapter")), false, "the health check never ran");
-    },
-    { devinHealth: { configDir, appDir: null } },
-  );
-});
-
-test("a non-Devin client hears about a newer adapter at the start of its next prompt", async () => {
+test("a client hears about a newer adapter at the start of its next prompt", async () => {
   const fake = new FakeT3();
   const configDir = mkdtempSync(path.join(os.tmpdir(), "t3-acp-update-"));
   const repoDir = mkdtempSync(path.join(os.tmpdir(), "t3-acp-update-repo-"));
@@ -4189,38 +3337,6 @@ test("a non-Devin client hears about a newer adapter at the start of its next pr
       assert.match(text, /then restart the agent\.\n\n$/);
     },
     { updateCheck: { configDir, repoDir, git, fetch } },
-  );
-});
-
-test("a Devin request in a shape the adapter can't read fails as before and warns once", async () => {
-  const fake = new FakeT3();
-  const configDir = mkdtempSync(path.join(os.tmpdir(), "t3-acp-devin-health-"));
-  await withAgent(
-    fake,
-    async (context, editor) => {
-      const sessionId = await newSession(context, fake);
-      const request = (method: string, params: unknown) =>
-        (context.request as unknown as (method: string, params: unknown) => Promise<unknown>)(method, params);
-      await assert.rejects(request("_cognition.ai/revert/execute", {}), (error: { code?: number }) => error.code === -32602);
-
-      fake.onDispatch = (messageId) => fake.emit({ type: "run.created", payload: { id: "run-bad-1", userMessageId: messageId, status: "completed" } });
-      await prompt(context, sessionId, "hello");
-      const first = updatesFor(editor, sessionId)[0] as { content?: { text?: string } };
-      assert.match(first.content?.text ?? "", /^⚠️ T3 adapter: Devin sent a Revert request the adapter couldn't read; Devin may have changed it\./);
-
-      // Devin's Rename goes through the same check; the standard session/set_title does not.
-      await assert.rejects(request("_cognition.ai/session/rename", { sessionId }), (error: { code?: number }) => error.code === -32602);
-      fake.onDispatch = (messageId) => fake.emit({ type: "run.created", payload: { id: "run-bad-2", userMessageId: messageId, status: "completed" } });
-      await prompt(context, sessionId, "again");
-      const texts = updatesFor(editor, sessionId)
-        .filter((update) => update.sessionUpdate === "agent_message_chunk")
-        .map((update) => (update as { content: { text: string } }).content.text);
-      assert.equal(texts.filter((text) => text.includes("sent a Rename request")).length, 1);
-    },
-    {
-      devinMeta: { "cognition.ai/revert": true, "cognition.ai/subagentSupport": true },
-      devinHealth: { configDir, appDir: null },
-    },
   );
 });
 
@@ -4265,6 +3381,101 @@ test("an item or run status T3 added since the adapter was checked shows as a no
       assert.equal(later.length, 2);
       assert.match(later[1]!, /reported a run status `levitating` the adapter doesn't know/);
     },
-    { devinHealth: { configDir, appDir: null } },
+    { updateCheck: { configDir, disabled: true } },
   );
 });
+
+test("a subagent that finishes after the editor's turn ended still shows as finished", async () => {
+  const fake = new FakeT3();
+  fake.otherThreads.set(CHILD, { runs: [{ id: "child-run", status: "running" }], turnItems: [] });
+  await withAgent(
+    fake,
+    async (context, editor) => {
+      const sessionId = await newSession(context, fake);
+      runOnDispatch(fake, "run-1", () => {
+        fake.item("run-1", subagentItem("running"));
+        fake.emit({ type: "run.updated", payload: { id: "run-1", status: "completed" } });
+      });
+      assert.equal((await prompt(context, sessionId, "delegate it")).stopReason, "end_turn");
+      await waitFor(() => fake.subscribedThreads.includes(CHILD));
+      fake.item("run-1", subagentItem("completed", { result: "Done late." }));
+      await waitFor(() =>
+        updatesFor(editor, sessionId).some((update) => update.sessionUpdate === "subagent_update" && isFinished((update as acp.SubagentUpdate).state)),
+      );
+      assert.equal(editor.updates.filter((update) => update.sessionUpdate === "tool_call" && !String(update.toolCallId).startsWith("subagent:")).length, 0, "no stray cards");
+    },
+    { subagents: true },
+  );
+});
+
+async function loadRevertThread(context: acp.ClientContext, fake: FakeT3): Promise<void> {
+  await context.request(acp.methods.agent.session.load, { sessionId: "t-rev", cwd: fake.workspace, mcpServers: [] });
+}
+
+test("/undo-edits takes back one turn's file edits at a time, newest first, without asking T3", async () => {
+  const fake = new FakeT3();
+  revertableThread(fake);
+  fake.projection.thread = { id: "t-rev", worktreePath: null };
+  const { notes, created } = agentEdits(fake);
+  await withAgent(fake, async (context, editor) => {
+    await loadRevertThread(context, fake);
+    const undo = async () => {
+      editor.updates.length = 0;
+      assert.deepEqual(await prompt(context, "t-rev", "/undo-edits"), { stopReason: "end_turn" });
+      return agentText(editor);
+    };
+    // Run 3 created new.txt; its failed edit changed nothing.
+    const first = await undo();
+    assert.match(first, /^Undid T3's file edits from the turn for \u201cask 3\u201d:\n- new\.txt: deleted \(T3 created it\)\n/);
+    assert.equal(existsSync(created), false);
+    assert.equal(readFileSync(notes, "utf8"), "alpha\nbeta\ngamma\n");
+
+    const second = await undo();
+    assert.match(second, /\u201cask 2\u201d:\n- notes\.txt: undone\n- edited\.txt: left as it is, because the agent's change was edited since\n/);
+    assert.equal(readFileSync(notes, "utf8"), "alpha\nbeta\n");
+
+    await undo();
+    assert.equal(readFileSync(notes, "utf8"), "alpha\n");
+    assert.match(await undo(), /^Nothing to undo/);
+    assert.deepEqual(fake.dispatched, [], "T3 never sees the command");
+    assert.equal(editor.menus[0]?.availableCommands[0]?.name, "undo-edits");
+  });
+});
+
+test("the next message tells T3 which edits /undo-edits took back, once", async () => {
+  const fake = new FakeT3();
+  revertableThread(fake);
+  fake.projection.thread = { id: "t-rev", worktreePath: null };
+  agentEdits(fake);
+  // Earlier tests leave notes for this thread id behind.
+  await (await claimRejected("t-rev")).commit();
+  await withAgent(fake, async (context) => {
+    await loadRevertThread(context, fake);
+    await prompt(context, "t-rev", "/undo-edits");
+    fake.onDispatch = (id) => fake.emit({ type: "run.created", payload: { id: `run-${id}`, userMessageId: id, status: "completed" } });
+    await prompt(context, "t-rev", "go on");
+    const sent = fake.dispatched.at(-1)?.context as { version: number; records: Array<Record<string, unknown>> } | undefined;
+    assert.equal(sent?.version, 1);
+    assert.equal(sent?.records.length, 1);
+    assert.equal(sent?.records[0]?.kind, "review-comment");
+    assert.equal(sent?.records[0]?.filePath, "new.txt");
+    assert.equal(sent?.records[0]?.rangeLabel, "whole file");
+    assert.match(String(sent?.records[0]?.text), /undid this file you created/);
+    await prompt(context, "t-rev", "and again");
+    assert.equal(fake.dispatched.at(-1)?.context, undefined, "each note goes to T3 once");
+  });
+});
+
+test("/undo-edits waits for T3 to finish its run", async () => {
+  const fake = new FakeT3();
+  revertableThread(fake);
+  const { notes } = agentEdits(fake);
+  fake.runs.push({ id: "run-4", ordinal: 4, userMessageId: "msg-4", status: "running" });
+  await withAgent(fake, async (context, editor) => {
+    await loadRevertThread(context, fake);
+    await prompt(context, "t-rev", "/undo-edits");
+    assert.match(agentText(editor), /still working/);
+    assert.equal(readFileSync(notes, "utf8"), "alpha\nbeta\ngamma\n");
+  });
+});
+

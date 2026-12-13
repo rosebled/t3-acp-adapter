@@ -1,7 +1,7 @@
 {
   "name": "t3-acp-adapter",
   "version": "0.1.0",
-  "description": "Use T3 Code threads from Zed, Lathe and Devin Desktop through the Agent Client Protocol",
+  "description": "Use T3 Code threads from Zed and Lathe through the Agent Client Protocol",
   "type": "module",
   "license": "MIT",
   "bin": {
@@ -15,9 +15,8 @@
     "node": ">=22"
   },
   "scripts": {
-    "compile": "tsc -p tsconfig.json && node -e \"try{require('node:fs').chmodSync('dist/src/main.js',0o755)}catch{}\"",
-    "build": "npm run compile && node dist/scripts/devin-setup.js --auto",
-    "devin-setup": "npm run compile && node dist/scripts/devin-setup.js",
+    "compile": "node -e \"require('node:fs').rmSync('dist/test',{recursive:true,force:true})\" && tsc -p tsconfig.json && node -e \"try{require('node:fs').chmodSync('dist/src/main.js',0o755)}catch{}\"",
+    "build": "npm run compile",
     "test": "npm run compile && node --test dist/test/*.test.js",
     "smoke": "npm run compile && node dist/scripts/smoke.js",
     "check-t3": "npm run compile && node dist/scripts/check-t3.js"

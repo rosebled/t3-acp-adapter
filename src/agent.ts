@@ -6,8 +6,6 @@ import * as acp from "@agentclientprotocol/sdk";
 import type * as acpUnstable from "@agentclientprotocol/sdk/unstable";
 
 import { debug, describeError, info, warn } from "./log.js";
-import { DevinSupport, type DevinHost } from "./devin/index.js";
-import { DevinSetup, setupNotice, type DevinSetupOptions } from "./devin/setup.js";
 import { NoticeBoard } from "./notices.js";
 import { UpdateChecker, type UpdateCheckOptions } from "./update.js";
 import { ServerAuth } from "./t3/auth.js";
@@ -38,7 +36,6 @@ import {
   planFromTurnItem,
   promptFromBlocks,
   imagesFromBlocks,
-  itemTime,
   PromptImageError,
   type ImageUpload,
   type T3TurnItem,
@@ -58,7 +55,7 @@ import {
 } from "./t3/models.js";
 import type { RpcStream } from "./t3/socket.js";
 import { claimRejected, recordRejected, rejectedContext, withdrawRejected, type ClaimedRejected } from "./t3/rejected.js";
-import { fullyUndone, outcomeReason, undoEdits, undoKey } from "./t3/undo.js";
+import { outcomeReason, undoEdits, undoKey } from "./t3/undo.js";
 
 type RunOutcome = "completed" | "failed" | "cancelled";
 
@@ -228,7 +225,7 @@ function createTurnView(messageId: string, mirrored = false): TurnView {
   };
 }
 
-/** The agent's own edits in some runs, as `/undo-edits` and Devin's revert take them back. */
+/** The agent's own edits in some runs, as `/undo-edits` takes them back. */
 export interface AgentEdits {
   edits: FileEdit[];
   /** One per item and file, from `undoKey`. */
@@ -243,11 +240,6 @@ export interface AgentEdits {
 export interface SubagentLink {
   readonly parent: SessionState;
   readonly subagentId: string;
-  /**
-   * Devin: shown as a subagent block on its parent's session (its id is the child thread's) instead
-   * of as an ACP subagent session of its own.
-   */
-  readonly inline: boolean;
   /** The parent run that started the task; `subagent.stop` names it. */
   runId: string | undefined;
   readonly origin: string | undefined;
@@ -383,10 +375,6 @@ export interface SessionState {
   readonly undoneEdits: Set<string>;
   /** Runs `/undo-edits` already went through, whether or not it could undo all their edits. */
   readonly undoneRuns: Set<string>;
-  /** While history is replayed, when T3 made the item being shown; Devin shows it as the entry's time. */
-  replayTime: string | undefined;
-  /** Set while history is replayed or absorbed: those edits are old and aren't offered for review. */
-  replaying: boolean;
 }
 
 /** The folder a new thread for `cwd` runs in: the project's root when `cwd` is that root, else `cwd` itself. */
@@ -465,8 +453,6 @@ function createSessionState(
     rewinding: false,
     undoneEdits: new Set(),
     undoneRuns: new Set(),
-    replayTime: undefined,
-    replaying: false,
   };
 }
 
@@ -485,16 +471,12 @@ export interface AgentOptions {
   readonly ignoreReplayedChoicesMs?: number;
   /** How long T3's titles are held back waiting for the echo of an editor rename. */
   readonly titleSettleMs?: number;
-  /** Devin: how often a rewind or fork checks whether T3 has applied it. */
+  /** How often a rewind or fork checks whether T3 has applied it. */
   readonly rollbackPollMs?: number;
-  /** Devin: overrides for its health check; tests point them at temp folders. */
-  readonly devinHealth?: { readonly configDir?: string; readonly appDir?: string | null };
   /** Overrides for the launch update check; tests point it at temp folders and fake network and git. */
   readonly updateCheck?: UpdateCheckOptions;
   /** Overrides for the T3 change check; tests fake T3's environment descriptor. */
   readonly t3Health?: { readonly fetch?: DescriptorFetch; readonly serverUrl?: string };
-  /** Devin: set the adapter up in Devin Desktop when it's installed, and remove that once it's gone. Off unless given. */
-  readonly devinSetup?: DevinSetupOptions;
 }
 
 const DEFAULT_IGNORE_REPLAYED_CHOICES_MS = 1_500;
@@ -639,9 +621,7 @@ export class T3AcpAgent {
   private readonly catalogs = new Map<string, { at: number; fetch: Promise<T3ProviderCatalog | undefined> }>();
   private listShell: { shell: T3Shell; at: number } | undefined;
   private readonly fetchQueue: Array<() => void> = [];
-  /** Devin Desktop's private extensions; does nothing for other editors. */
-  private readonly devin: DevinSupport;
-  /** The one notice board both Devin's health check and the update check offer through. */
+  /** The one notice board the update check and the T3 change check offer through. */
   private readonly notices: NoticeBoard;
   /** The launch update check for the adapter's own checkout. */
   private readonly updateCheck: UpdateChecker;
@@ -650,7 +630,6 @@ export class T3AcpAgent {
   private updateCheckDone: Promise<void> = Promise.resolve();
   /** Lathe's review notifications, recorded in the order they arrived. */
   private reviewNotes: Promise<void> = Promise.resolve();
-  private readonly devinSetup: DevinSetup | undefined;
 
   constructor(private readonly options: AgentOptions = {}, client?: T3Api) {
     this.client =
@@ -661,13 +640,8 @@ export class T3AcpAgent {
     this.reconnectGraceMs = options.reconnectGraceMs ?? DEFAULT_RECONNECT_GRACE_MS;
     this.ignoreReplayedChoicesMs = options.ignoreReplayedChoicesMs ?? DEFAULT_IGNORE_REPLAYED_CHOICES_MS;
     this.titleSettleMs = options.titleSettleMs ?? DEFAULT_TITLE_SETTLE_MS;
-    const configDir = options.devinHealth?.configDir ?? options.updateCheck?.configDir;
+    const configDir = options.updateCheck?.configDir;
     this.notices = new NoticeBoard({ ...(configDir === undefined ? {} : { configDir }) });
-    this.devin = new DevinSupport(this.devinHost(), {
-      ...(options.devinHealth?.appDir === undefined ? {} : { appDir: options.devinHealth.appDir }),
-      ...(options.rollbackPollMs === undefined ? {} : { rollbackPollMs: options.rollbackPollMs }),
-      board: this.notices,
-    });
     this.updateCheck = new UpdateChecker({ ...options.updateCheck }, this.notices);
     const serverUrl = options.t3Health?.serverUrl ?? (this.client as { serverUrl?: unknown }).serverUrl;
     this.t3Health = new T3Health({
@@ -676,7 +650,6 @@ export class T3AcpAgent {
       ...(options.t3Health?.fetch === undefined ? {} : { fetch: options.t3Health.fetch }),
     });
     (this.client as { watchHealth?: (health: T3Health) => void }).watchHealth?.(this.t3Health);
-    this.devinSetup = options.devinSetup === undefined ? undefined : new DevinSetup(options.devinSetup);
   }
 
   /** Settles once the launch update check finished; for tests and tools. */
@@ -699,45 +672,16 @@ export class T3AcpAgent {
     app.onNotification(acp.methods.agent.session.cancel, (context) => this.cancel(context.params));
     app.onNotification(LATHE_EDITS_REJECTED, { parse: parseLatheEditRejections }, (context) => this.editsRejected(context.params));
     app.onNotification(LATHE_REJECT_UNDONE, { parse: parseLatheEditRejections }, (context) => this.rejectUndone(context.params));
-    this.devin.register(app);
     return app;
-  }
-
-  /** What Devin support reaches of the agent. */
-  private devinHost(): DevinHost {
-    return {
-      client: this.client,
-      session: (sessionId) => this.sessions.get(sessionId),
-      notifyUpdate: (session, update) => this.notifyUpdate(session, update),
-      shownPath: (session, filePath) => this.shownPath(session, filePath),
-      agentEditsOf: (session, runIds, skip) => this.agentEditsOf(session, runIds, skip),
-      setTitle: (params) => this.setTitle(params),
-      stopTask: (child) => {
-        const link = child.subagent;
-        if (link === undefined || !isActiveTaskStatus(link.status)) return "not running";
-        if (!this.canStopTask(link)) return "can't stop";
-        this.stopTask(child, link);
-        return "stopped";
-      },
-      threadsChanged: () => {
-        this.listShell = undefined;
-      },
-    };
   }
 
   private initialize(params: acp.InitializeRequest): acp.InitializeResponse {
     this.acceptsSubagents = params.clientCapabilities?.subagents != null;
     this.acceptsForms = params.clientCapabilities?.elicitation?.form != null;
-    const devinCapabilities = this.devin.initialize(params);
     // Every client hears about a newer adapter, once per version; the check never delays this reply.
     this.updateCheckDone = this.updateCheck.begin();
     // T3's version and protocol, for the notices about T3 changes; never delays this reply.
     void this.t3Health.begin();
-    // Devin: in the background; a change shows as a notice like the update check's.
-    void this.devinSetup?.sync().then((report) => {
-      const message = setupNotice(report);
-      if (message !== undefined) this.notices.offer({ id: `devin-setup:${Date.now()}`, level: "info", message });
-    });
     return {
       protocolVersion: 1,
       agentCapabilities: {
@@ -745,7 +689,6 @@ export class T3AcpAgent {
         promptCapabilities: { image: true, audio: false, embeddedContext: true },
         sessionCapabilities: { list: {}, resume: {}, close: {}, title: {} } as acp.SessionCapabilities,
         _meta: {
-          ...devinCapabilities,
           [LATHE_EDIT_REJECTIONS]: true,
           // Older Lathe and Zed replay saved picks anyway; applyConfigOption ignores those.
           ...(this.ignoreReplayedChoicesMs > 0 ? { [LATHE_SKIP_SAVED_DEFAULTS]: true } : {}),
@@ -1137,7 +1080,6 @@ export class T3AcpAgent {
     this.withdrawApprovals(session);
     if (session.lostTimer !== undefined) clearTimeout(session.lostTimer);
     if (session.retryTimer !== undefined) clearTimeout(session.retryTimer);
-    this.devin.sessionClosed(session);
     // A prompt still waiting ends now rather than never.
     const active = session.active;
     if (active !== undefined) this.failIfOpen(session, active, reason);
@@ -1541,8 +1483,7 @@ export class T3AcpAgent {
   }
 
   /**
-   * Notices with no pop-up to go to (or with the extension not installed): they go into the chat as
-   * one update, before anything else for this prompt, then count as shown.
+   * Notices go into the chat as one update, before anything else for this prompt, then count as shown.
    */
   private async sendNotices(session: SessionState): Promise<void> {
     if (session.muted || session.closed) return;
@@ -1552,7 +1493,7 @@ export class T3AcpAgent {
     this.notifyUpdate(session, {
       sessionUpdate: "agent_message_chunk",
       // The blank line keeps the reply that follows from running into the notice.
-      content: { type: "text", text: `${notices.map((notice) => `⚠️ ${notice.chatMessage ?? notice.message}`).join("\n\n")}\n\n` },
+      content: { type: "text", text: `${notices.map((notice) => `⚠️ ${notice.message}`).join("\n\n")}\n\n` },
     });
     await session.notifications;
     if (session.closed) {
@@ -1596,7 +1537,7 @@ export class T3AcpAgent {
       throw new acp.RequestError(-32603, "A T3 run is already active in this session.");
     }
     if (session.rewinding) throw new acp.RequestError(-32603, "The thread is being rewound; send the message once that finishes.");
-    const active = createTurnView(this.devin.promptMessageId(session, params) ?? randomUUID());
+    const active = createTurnView(randomUUID());
     session.active = active;
     session.ownMessageIds.add(active.messageId);
     if (session.connectionLost) this.armLostTimer(session);
@@ -1719,7 +1660,6 @@ export class T3AcpAgent {
       const found = await this.agentEditsOf(session, new Set([run.id as string]), session.undoneEdits);
       this.ensureOpen(session);
       const outcomes = await undoEdits(found.edits);
-      this.devin.withdrawFromReview(session, fullyUndone(found.keys, outcomes));
       session.undoneRuns.add(run.id as string);
       // Only edits actually taken back count as undone: a later revert still reports, and stops at, the rest.
       const undone = new Set(outcomes.filter((outcome) => outcome.status === "success").map((outcome) => outcome.path));
@@ -1918,7 +1858,6 @@ export class T3AcpAgent {
       }
     }
     session.snapshotSeen = true;
-    this.devin.scheduleRevertSteps(session);
     for (const waiter of session.snapshotWaiters.splice(0)) waiter();
     if (session.subagent !== undefined) this.settleChildWatch(session, 0);
   }
@@ -1941,7 +1880,6 @@ export class T3AcpAgent {
             .map((item) => item as T3TurnItem);
     const views = new Map<string, TurnView>();
     session.muted = history === "absorb";
-    session.replaying = true;
     try {
       for (const item of items) {
         const runId = typeof item.runId === "string" ? item.runId : undefined;
@@ -1952,14 +1890,11 @@ export class T3AcpAgent {
           view.runId = runId;
           views.set(key, view);
         }
-        session.replayTime = itemTime(item as Record<string, unknown>);
         if (item.type === "user_message") this.mirrorUserMessage(session, view, item as T3TurnItem & { messageId?: unknown });
         else this.handleTurnItem(session, view, item);
       }
     } finally {
       session.muted = false;
-      session.replaying = false;
-      session.replayTime = undefined;
     }
     for (const [key, view] of views) {
       if (history === "replay") session.historyViews.push(view);
@@ -1981,7 +1916,6 @@ export class T3AcpAgent {
       this.t3Health.runStatus(payload.status);
       session.runs.set(payload.id, payload.status);
       if (terminalOutcome(payload.status) !== undefined) this.settleRunApprovals(session, payload.id);
-      if (terminalOutcome(payload.status) !== undefined || payload.status === "rolled_back") this.devin.scheduleRevertSteps(session);
       if (session.subagent !== undefined) this.settleChildWatch(session, CHILD_SETTLE_MS);
     }
   }
@@ -2133,13 +2067,10 @@ export class T3AcpAgent {
     }
     const delta = tracker.update(typeof item.text === "string" ? item.text : "");
     if (delta.length > 0) {
-      const messageMeta = this.devin.messageMeta(item.messageId);
       this.notifyUpdate(session, {
         sessionUpdate: "user_message_chunk",
         content: { type: "text", text: delta },
         ...(typeof item.id === "string" ? { messageId: item.id } : {}),
-        // Devin offers "Revert to message" on a message that carries the id its steps list.
-        ...(messageMeta === undefined ? {} : { _meta: messageMeta }),
       });
     }
     this.mirrorUserImages(session, item);
@@ -2148,8 +2079,6 @@ export class T3AcpAgent {
   /** Shows a message's images after its text, fetched from T3; one T3 can't serve becomes a note. */
   private mirrorUserImages(session: SessionState, item: T3TurnItem): void {
     if (typeof item.id !== "string" || session.imagesSent.has(item.id) || session.closed) return;
-    // A Devin subagent block shows no user messages.
-    if (session.subagent?.inline === true) return;
     const images = (Array.isArray(item.attachments) ? item.attachments : []).flatMap((attachment: unknown) => {
       if (!isObject(attachment) || attachment.type !== "image" || typeof attachment.id !== "string") return [];
       const name = typeof attachment.name === "string" && attachment.name.trim() !== "" ? attachment.name : "image";
@@ -2162,7 +2091,6 @@ export class T3AcpAgent {
     if (session.muted) return;
     const messageId = item.id;
     const signal = session.closing.signal;
-    const meta = this.devin.replayedMessageMeta(session, (item as { messageId?: unknown }).messageId);
     // Fetched now, in parallel, but sent in order: later updates wait behind them. Closing the
     // session ends the fetches, so a load or prompt waiting on the chain isn't held up.
     const fetched = images.map((image) =>
@@ -2180,7 +2108,6 @@ export class T3AcpAgent {
           sessionUpdate: "user_message_chunk",
           content: content ?? { type: "text", text: `\n[Image: ${image.name}]` },
           messageId,
-          ...(meta === undefined ? {} : { _meta: meta }),
         };
         await session.client.notify(acp.methods.client.session.update, { sessionId: session.sessionId, update }).catch((error: unknown) => {
           warn(`could not send an ACP update: ${describeError(error)}`);
@@ -2268,9 +2195,6 @@ export class T3AcpAgent {
       (item.type === "file_change" && item.oldStr === undefined) ||
       ((item.type === "command_execution" || item.type === "dynamic_tool") &&
         (item as { outputOmitted?: unknown }).outputOmitted === true);
-    // Live edits, not history being replayed, go to the edit review extension.
-    const live = !session.replaying && !session.muted;
-    if (live && !wanted && item.type === "file_change" && item.status === "completed") this.devin.offerForReview(session, item);
     if (!wanted || typeof item.id !== "string" || session.muted || session.closed) return;
     if (item.status !== "completed" && item.status !== "failed") return;
     const key = `${item.id}:${item.status}`;
@@ -2284,7 +2208,6 @@ export class T3AcpAgent {
         if (session.closed) return;
         if (!isObject(full) || full.id !== itemId) return;
         this.sendTool(session, view, full as T3TurnItem);
-        if (live && full.type === "file_change" && full.status === "completed") this.devin.offerForReview(session, full as T3TurnItem);
       })
       .catch((error: unknown) => {
         debug(`could not fetch turn item ${itemId}: ${describeError(error)}`);
@@ -2538,12 +2461,11 @@ export class T3AcpAgent {
       .then(() => {
         // Answered elsewhere, or the prompt ended, while earlier updates were being sent.
         if (state?.resolved === true || view.outcome !== undefined || withdraw.signal.aborted || session.closed) return undefined;
-        const inline = this.devin.inlineTarget(session);
         return session.client.request(
           acp.methods.client.session.requestPermission,
           {
-            sessionId: inline?.root.sessionId ?? session.sessionId,
-            toolCall: inline === undefined ? toolCall : { ...toolCall, _meta: { ...(toolCall._meta ?? {}), ...inline.meta } },
+            sessionId: session.sessionId,
+            toolCall,
             options,
           },
           { cancellationSignal: withdraw.signal, stopWaitingOnCancel: true },
@@ -2600,7 +2522,7 @@ export class T3AcpAgent {
    */
   private handleQuestion(session: SessionState, view: TurnView, item: T3TurnItem): void {
     if (!this.acceptsForms) return;
-    const form = questionForm(item, { typedChoices: this.devin.typedChoices });
+    const form = questionForm(item);
     if (form === undefined) return;
     const begun = this.beginRequest(session, view, item);
     if (begun === undefined) return;
@@ -2616,7 +2538,7 @@ export class T3AcpAgent {
           acp.methods.client.elicitation.create,
           {
             mode: "form",
-            sessionId: this.devin.inlineTarget(session)?.root.sessionId ?? session.sessionId,
+            sessionId: session.sessionId,
             ...(toolCallId === undefined ? {} : { toolCallId }),
             message: form.message,
             requestedSchema: form.requestedSchema,
@@ -2673,7 +2595,7 @@ export class T3AcpAgent {
   private handleSubagentItem(session: SessionState, view: TurnView, item: T3TurnItem): void {
     const childThreadId = typeof item.childThreadId === "string" && item.childThreadId.length > 0 ? item.childThreadId : undefined;
     const subagentId = typeof item.subagentId === "string" ? item.subagentId : undefined;
-    if (!(this.acceptsSubagents || this.devin.inlineSubagents) || childThreadId === undefined || subagentId === undefined) {
+    if (!this.acceptsSubagents || childThreadId === undefined || subagentId === undefined) {
       this.sendTool(session, view, item);
       return;
     }
@@ -2728,7 +2650,6 @@ export class T3AcpAgent {
     child.subagent = {
       parent,
       subagentId,
-      inline: this.devin.inlineSubagents,
       runId,
       origin: typeof item.origin === "string" ? item.origin : undefined,
       driver: typeof item.driver === "string" ? item.driver : undefined,
@@ -2749,14 +2670,6 @@ export class T3AcpAgent {
 
   /** Tells the editor about the child (first call) or what changed about it, on the parent's stream. */
   private announceChild(parent: SessionState, child: SessionState, link: SubagentLink, item: T3TurnItem): void {
-    // Devin shows it as a block in the parent's chat.
-    if (link.inline) {
-      if (!this.devin.announceBlock(parent, child, link, item)) return;
-      // Its own updates queue behind the block's opening (notifyUpdate keeps them on one queue).
-      child.notifications = parent.notifications;
-      void this.watch(child);
-      return;
-    }
     const first = link.sentState === undefined && link.sentTitle === undefined && link.sentCanCancel === undefined;
     const title = item.title ?? (firstLine(item.prompt ?? "") || undefined);
     const state = subagentState(link.status);
@@ -2798,7 +2711,7 @@ export class T3AcpAgent {
     if (parent.closed) return;
     for (const child of parent.children.values()) {
       const link = child.subagent;
-      if (link === undefined || link.inline || child.closed || link.sentState === undefined) continue;
+      if (link === undefined || child.closed || link.sentState === undefined) continue;
       this.notifyUpdate(parent, {
         sessionUpdate: "subagent_update",
         sessionId: child.sessionId,
@@ -2812,8 +2725,6 @@ export class T3AcpAgent {
   /** The child's first user message is the task's prompt: shown as the parent's message to it. */
   private mirrorTaskPrompt(child: SessionState, link: SubagentLink, messageId: string, text: string): void {
     link.promptMessageId = messageId;
-    // A Devin subagent block shows the task from its start already.
-    if (link.inline) return;
     if (text === link.promptText) return;
     link.promptText = text;
     this.notifyUpdate(child, {
@@ -2901,21 +2812,13 @@ export class T3AcpAgent {
   /** Updates go out in order per session, including ones sent between prompts. */
   private notifyUpdate(session: SessionState, update: acp.SessionUpdate): void {
     if (session.muted || session.closed) return;
-    // Devin: replayed updates carry T3's times, and a subagent block's go to its top-level session.
-    const routed = this.devin.routeUpdate(session, update);
-    if (routed === null) return;
-    const notification: acp.SessionNotification = { sessionId: routed.target.sessionId, update: routed.update };
-    // A Devin subagent block's updates share its top-level session's queue, so they stay in order
-    // with the block opening, reopening and ending there.
-    const queue = routed.target;
-    const sent = queue.notifications
+    const notification: acp.SessionNotification = { sessionId: session.sessionId, update };
+    session.notifications = session.notifications
       // Updates queued before the session closed are dropped too.
       .then(() => (session.closed ? undefined : session.client.notify(acp.methods.client.session.update, notification)))
       .catch((error: unknown) => {
         warn(`could not send an ACP update: ${describeError(error)}`);
       });
-    queue.notifications = sent;
-    session.notifications = sent;
   }
 
   private finish(session: SessionState, active: TurnView, outcome: RunOutcome): void {

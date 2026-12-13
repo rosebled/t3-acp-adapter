@@ -73,30 +73,26 @@ function newer(aheadBy = 2, behindBy = 0, files: Array<{ filename: string }> = [
   };
 }
 
-test("newer commits on main are one notice that the extension can apply", async () => {
+test("newer commits on main are one notice that says how to install them", async () => {
   const configDir = tempDir("t3-acp-update-");
   const repoDir = repo();
   const board = new NoticeBoard({ configDir });
   const { git } = fakeGit();
   const { fetch, urls } = fakeFetch(() => newer());
-  const nodePath = "/opt/node/bin/node";
-
-  await new UpdateChecker({ configDir, repoDir, git, fetch, nodePath }, board).check();
+  await new UpdateChecker({ configDir, repoDir, git, fetch }, board).check();
 
   const notices = board.take();
   assert.equal(notices.length, 1);
   const notice = notices[0]!;
   assert.equal(notice.id, `update@${LATEST}`);
   assert.equal(notice.level, "info");
-  assert.equal(notice.message, "T3 adapter: an update is available (2 new changes on GitHub).");
-  assert.match(notice.chatMessage ?? "", /^T3 adapter: an update is available \(2 new changes\)\. To install it, run `git pull && npm run build` in .+, then restart the agent\.$/);
-  assert.match(notice.chatMessage ?? "", new RegExp(`in ${repoDir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}, then restart`));
-  assert.deepEqual(notice.action, { kind: "update", repo: repoDir, nodePath, extensionChanged: false, canApply: true });
+  assert.match(notice.message, /^T3 adapter: an update is available \(2 new changes\)\. To install it, run `git pull && npm run build` in .+, then restart the agent\.$/);
+  assert.match(notice.message, new RegExp(`in ${repoDir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}, then restart`));
   assert.match(urls[0]!, new RegExp(`/compare/${HEAD}\\.\\.\\.main$`));
   assert.equal(urls.length, 1);
 });
 
-test("a dirty checkout offers the notice without an Update button", async () => {
+test("a dirty checkout gets a notice to update it by hand", async () => {
   const configDir = tempDir("t3-acp-update-");
   const board = new NoticeBoard({ configDir });
   const { git } = fakeGit({ status: " M src/agent.ts\n" });
@@ -105,15 +101,13 @@ test("a dirty checkout offers the notice without an Update button", async () => 
   await new UpdateChecker({ configDir, repoDir: repo(), git, fetch }, board).check();
 
   const [notice] = board.take();
-  assert.equal(notice?.action?.canApply, false);
   assert.equal(
     notice?.message,
     "T3 adapter: an update is available on GitHub, but this copy has local changes, so update it yourself (git pull, then npm run build).",
   );
-  assert.equal(notice?.chatMessage, undefined, "the chat repeats the pop-up when there is nothing to install");
 });
 
-test("local commits main doesn't have also block the Update button", async () => {
+test("local commits main doesn't have also mean updating by hand", async () => {
   const configDir = tempDir("t3-acp-update-");
   const board = new NoticeBoard({ configDir });
   const { git } = fakeGit();
@@ -122,11 +116,10 @@ test("local commits main doesn't have also block the Update button", async () =>
   await new UpdateChecker({ configDir, repoDir: repo(), git, fetch }, board).check();
 
   const [notice] = board.take();
-  assert.equal(notice?.action?.canApply, false);
   assert.match(notice?.message ?? "", /this copy has local changes, so update it yourself/);
 });
 
-test("a local sha GitHub doesn't know falls back to the latest main sha, without an Update button", async () => {
+test("a local sha GitHub doesn't know falls back to the latest main sha, updated by hand", async () => {
   const configDir = tempDir("t3-acp-update-");
   const board = new NoticeBoard({ configDir });
   const { git } = fakeGit();
@@ -138,7 +131,6 @@ test("a local sha GitHub doesn't know falls back to the latest main sha, without
   assert.match(urls[1]!, /\/commits\/main$/);
   const [notice] = board.take();
   assert.equal(notice?.id, `update@${LATEST}`);
-  assert.equal(notice?.action?.canApply, false);
   assert.match(notice?.message ?? "", /this copy has local changes/);
 });
 
@@ -196,17 +188,6 @@ test("a version already shown isn't offered again", async () => {
   await board.markSent(board.take());
   await new UpdateChecker(options, board).check();
   assert.deepEqual(board.take(), []);
-});
-
-test("a changed extension file marks the notice as touching the extension", async () => {
-  const configDir = tempDir("t3-acp-update-");
-  const board = new NoticeBoard({ configDir });
-  const { git } = fakeGit();
-  const { fetch } = fakeFetch(() => newer(2, 0, [{ filename: "src/agent.ts" }, { filename: "extension/src/extension.ts" }]));
-
-  await new UpdateChecker({ configDir, repoDir: repo(), git, fetch }, board).check();
-
-  assert.equal(board.take()[0]?.action?.extensionChanged, true);
 });
 
 test("a checkout on another branch, without .git or with a non-GitHub origin never asks GitHub", async () => {
@@ -275,7 +256,6 @@ test("a compare GitHub cut short asks for main's tip, so the notice names the re
 
   const [notice] = board.take();
   assert.equal(notice?.id, `update@${tip}`);
-  assert.equal(notice?.action?.extensionChanged, true, "with the file list cut short, assume the extension changed");
   assert.ok(urls.some((url) => url.endsWith("/commits/main")));
 });
 

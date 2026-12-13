@@ -1,8 +1,8 @@
 /**
  * Watches for T3 changes the adapter can't follow. The adapter reads T3 leniently, so a renamed
  * item, a new run status or a reshaped command would otherwise just turn a feature off without a
- * word. This reports each such problem once, through the shared notice board (a pop-up with the
- * Devin companion extension, otherwise a short notice in the chat).
+ * word. This reports each such problem once, through the shared notice board (a short notice in
+ * the chat).
  *
  * The known names below are T3's own (packages/contracts/src/orchestrationV2.ts), as of the T3
  * build this adapter was last checked against. Everything here is best effort: no error and no

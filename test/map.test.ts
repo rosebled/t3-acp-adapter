@@ -423,7 +423,7 @@ test("questionForm matches T3's answers: option values, labels, typed text and m
   assert.equal(questionForm({ type: "user_input_request", responseMode: "message", questions: [{ id: "a", question: "Q", options: [] }] }), undefined);
 });
 
-test("questionForm for Devin takes a typed answer in the choice field itself, with no extra field", async () => {
+test("questionForm keeps a separate typed field, and typed text in the choice still counts", async () => {
   const { questionForm } = await import("../src/t3/map.js");
   const item = {
     type: "user_input_request",
@@ -433,20 +433,10 @@ test("questionForm for Devin takes a typed answer in the choice field itself, wi
       { id: "tags", question: "Tags", multiSelect: true, options: [{ label: "X", description: "x" }] },
     ],
   };
-  const devin = questionForm(item, { typedChoices: true });
-  assert.ok(devin);
-  assert.equal(devin.requestedSchema.properties?.q0_other, undefined, "Devin's panel types into the choice field");
-  assert.ok(devin.requestedSchema.properties?.q2_other !== undefined, "a multi-select keeps its typed field");
-  assert.deepEqual(devin.requestedSchema.required, ["q0", "q1"]);
-  assert.deepEqual(devin.answers({ q0: "  Mango ", q1: "Yes" }), { fruit: "Mango", strict: "Yes", tags: [] });
-  assert.deepEqual(devin.answers({ q0: "Pear", q1: "Yes" }), { fruit: "Pear", strict: "Yes", tags: [] });
-  assert.equal(devin.answers({ q0: "Mango", q1: "No" }), undefined, "no typed answer where T3 forbids one");
-  const suggested = questionForm({ type: "user_input_request", questions: [{ id: "f", question: "Fruit", initialAnswer: "Kiwi", options: [{ label: "Apple", description: "a" }] }] }, { typedChoices: true });
-  assert.equal((suggested?.requestedSchema.properties?.q0 as { default?: string } | undefined)?.default, "Kiwi", "T3's suggested answer stays");
-  // Other editors keep the separate field, and typed text in the choice still counts.
-  const plain = questionForm(item);
-  assert.ok(plain?.requestedSchema.properties?.q0_other !== undefined);
-  assert.deepEqual(plain.answers({ q0: "Mango", q1: "Yes" }), { fruit: "Mango", strict: "Yes", tags: [] });
+  const form = questionForm(item);
+  assert.ok(form?.requestedSchema.properties?.q0_other !== undefined);
+  assert.deepEqual(form.answers({ q0: "Mango", q1: "Yes" }), { fruit: "Mango", strict: "Yes", tags: [] });
+  assert.equal(form.answers({ q0: "Pear", q1: "No" }), undefined, "no typed answer where T3 forbids one");
 });
 
 test("questionForm follows T3 on optional multi-selects and strict minimum counts", async () => {

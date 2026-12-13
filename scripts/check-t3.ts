@@ -41,7 +41,7 @@ const T3_INTERFACES: ReadonlyArray<[string, ReadonlyArray<string>]> = [
 ];
 
 /** Files that read T3 data through plain property reads. */
-const READING_FILES = ["src/agent.ts", "src/t3/map.ts", "src/t3/client.ts", "src/t3/models.ts", "src/t3/commands.ts", "src/t3/undo.ts", "src/devin/index.ts", "src/devin/steps.ts"];
+const READING_FILES = ["src/agent.ts", "src/t3/map.ts", "src/t3/client.ts", "src/t3/models.ts", "src/t3/commands.ts", "src/t3/undo.ts"];
 
 /** Variable names that hold T3 data in those files; reads on them (and chains after them) are checked. */
 const T3_HOLDERS = [
@@ -73,7 +73,6 @@ const T3_HOLDERS = [
 const NOT_T3_FIELDS: Readonly<Record<string, string>> = {
   length: "JavaScript",
   size: "JavaScript",
-  filesCount: "the adapter's own checkpoint summary in src/devin/steps.ts, built from T3's filesTotal",
 };
 
 /** Lower bounds on what the scraping finds, so an adapter refactor can't make it check nothing. */
