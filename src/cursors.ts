@@ -145,6 +145,13 @@ export class SessionCursors {
   invalidate(cursorId: string): void {
     const entry = this.entries.get(cursorId);
     this.invalid.add(cursorId);
+    // Ids at a position count up, so one an earlier process gave out implies the lower ones were too.
+    const parsed = parseCursorId(cursorId);
+    const suffix = /:(\d+)$/.exec(cursorId);
+    if (parsed !== null && suffix !== null) {
+      const key = parsed.runId ?? "";
+      this.issued.set(key, Math.max(this.issued.get(key) ?? 0, Number(suffix[1]) + 1));
+    }
     this.entries.delete(cursorId);
     if (entry !== undefined && this.current.get(entry.runId ?? "") === cursorId) this.current.delete(entry.runId ?? "");
   }

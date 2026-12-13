@@ -3689,6 +3689,21 @@ test("after a resume, a rewind offers the position under an id it hasn't given o
       ]);
       assert.deepEqual(await rewind(context, "t-rev", "t3:run-1:1"), {});
       await assert.rejects(rewind(context, "t-rev", "t3:run-1"), rejectsWith(-32602));
+      assert.equal(cursorEvents(editor, "t-rev").at(-1)?.cursorId, "t3:run-1:2");
+    },
+    { cursors: "rewind" },
+  );
+});
+
+test("after a resume, rewinding to an id an earlier process gave out never brings back a lower one", async () => {
+  const fake = new FakeT3();
+  revertableThread(fake);
+  await withAgent(
+    fake,
+    async (context, editor) => {
+      await context.request(acp.methods.agent.session.resume, { sessionId: "t-rev", cwd: fake.workspace });
+      await rewind(context, "t-rev", "t3:run-1:3");
+      assert.equal(cursorEvents(editor, "t-rev").at(-1)?.cursorId, "t3:run-1:4");
     },
     { cursors: "rewind" },
   );
@@ -3725,6 +3740,32 @@ test("a rewind made in T3 whose runs report in apart is cut once, through every 
       const rewound = cursorEvents(editor, "t-rev").filter((event) => event.sessionUpdate === "session_rewound");
       assert.deepEqual(rewound, [{ sessionUpdate: "session_rewound", cursorId: "t3:run-1" }]);
       await assert.rejects(rewind(context, "t-rev", "t3:run-2"), rejectsWith(-32602));
+    },
+    { cursors: "rewind" },
+  );
+});
+
+test("a rewind made in T3 leaves runs started there since in place", async () => {
+  const fake = new FakeT3();
+  revertableThread(fake);
+  await withAgent(
+    fake,
+    async (context, editor) => {
+      await loadRevertThread(context, fake);
+      const runs = fake.projection.runs as Array<Record<string, unknown>>;
+      for (const run of runs) if ((run.ordinal as number) > 1) run.status = "rolled_back";
+      runs.push({ id: "run-4", ordinal: 4, userMessageId: "msg-4", status: "running" });
+      fake.emit({ type: "run.updated", payload: { id: "run-2", userMessageId: "msg-2", status: "rolled_back" } });
+      fake.emit({ type: "run.updated", payload: { id: "run-3", userMessageId: "msg-3", status: "rolled_back" } });
+      fake.emit({ type: "run.created", payload: { id: "run-4", userMessageId: "msg-4", status: "running" } });
+      await waitFor(() => cursorEvents(editor, "t-rev").at(-1)?.cursorId === "t3:run-1:1");
+      // A later rollback of the new run in T3 still reaches the editor.
+      runs[3]!.status = "completed";
+      fake.emit({ type: "run.updated", payload: { id: "run-4", userMessageId: "msg-4", status: "completed" } });
+      await waitFor(() => cursorEvents(editor, "t-rev").at(-1)?.cursorId === "t3:run-4");
+      runs[3]!.status = "rolled_back";
+      fake.emit({ type: "run.updated", payload: { id: "run-4", userMessageId: "msg-4", status: "rolled_back" } });
+      await waitFor(() => cursorEvents(editor, "t-rev").filter((event) => event.sessionUpdate === "session_rewound").length === 2);
     },
     { cursors: "rewind" },
   );

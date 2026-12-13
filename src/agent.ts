@@ -3231,16 +3231,18 @@ export class T3AcpAgent {
     const runs = threadRuns(await this.client.threadProjection(session.threadId, ["runs"]));
     if (session.closed) return;
     if (session.rewinding || session.rewinds !== rewinds) {
-      // Another rewind landed meanwhile; look again at what it left unhandled.
-      const left = [...pending].filter((runId) => !session.rolledBackByUs.has(runId));
+      // Another rewind is running or landed meanwhile; look again at what it leaves unhandled. A
+      // running one has marked its runs only tentatively, so all of them wait for it to end.
+      const left = session.rewinding ? [...pending] : [...pending].filter((runId) => !session.rolledBackByUs.has(runId));
       for (const runId of left) this.noteT3Rollback(session, runId);
       return;
     }
     const cutAt = Math.min(...runs.filter((run) => pending.has(run.id)).map((run) => run.ordinal));
     if (!Number.isFinite(cutAt)) return;
     const kept = runs.filter((run) => run.ordinal < cutAt && run.status !== "rolled_back").at(-1);
-    // Everything after the kept run, including runs whose rolled_back event hasn't arrived yet.
-    const removed = new Set(runs.filter((run) => run.ordinal > (kept?.ordinal ?? -Infinity)).map((run) => run.id));
+    // Every rolled-back run after the kept one, including those whose event hasn't arrived yet; not
+    // runs started in T3 since.
+    const removed = new Set(runs.filter((run) => run.ordinal > (kept?.ordinal ?? -Infinity) && run.status === "rolled_back").map((run) => run.id));
     const cursor = session.cursors.currentFor(kept?.id);
     if (cursor === undefined) {
       debug("T3 rewound the thread to a point the editor holds no cursor for; its copy stays until reopened");
