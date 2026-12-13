@@ -77,6 +77,8 @@ The editor's `/` menu lists what T3's composer offers for the session's model in
 
 The menu also has the adapter's own `/undo-edits`, which T3 never sees: it takes back the file edits of T3's last turn that made any, only the lines the agent changed, and says in the chat what it undid. Run it again to undo the turn before. Your next message tells T3 which edits it undid, the same way as Reject in Lathe's edit review. It leaves changes made by commands, and files edited since, as they are.
 
+Editors that support ACP's unstable session cursors can rewind and fork. The adapter marks a cursor at the start of the thread and at the end of each T3 run, live and on replay. Rewinding to one rolls the T3 thread back to that point, stopping any run still going first. It doesn't restore files, as ACP's rewind spec says, so use `/undo-edits` or T3's own restore for those. A rewind made in T3 shows up in the editor too. Forking copies the thread up to a cursor (or all of it) into a new T3 thread, titled "(fork)", that opens in the editor right away. Lathe and Zed don't send these yet: their rewind is still local-only.
+
 Subagents and delegated tasks show as ACP subagents in editors that support them (Zed and Lathe): a card in the parent thread that opens the subagent's own T3 thread, streaming live, with its approval prompts and a Stop button for Claude subagents and T3 delegated tasks. Reopening a thread replays its subagents too. A finished subagent's thread stops being watched until it runs again. Editors without subagent support, and tasks running on another machine, get a plain card with the task's result.
 
 ## Development
@@ -85,10 +87,6 @@ Subagents and delegated tasks show as ACP subagents in editors that support them
 npm test        # builds, then runs the unit tests against a fake T3 server
 npm run smoke   # end-to-end check against your real local T3 server; archives the thread it creates
 ```
-
-## Not done yet
-
-- Rewinding to an earlier message from Lathe and Zed (their rewind is local-only).
 
 ## Why
 

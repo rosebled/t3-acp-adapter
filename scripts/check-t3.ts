@@ -41,7 +41,7 @@ const T3_INTERFACES: ReadonlyArray<[string, ReadonlyArray<string>]> = [
 ];
 
 /** Files that read T3 data through plain property reads. */
-const READING_FILES = ["src/agent.ts", "src/t3/map.ts", "src/t3/client.ts", "src/t3/models.ts", "src/t3/commands.ts", "src/t3/undo.ts"];
+const READING_FILES = ["src/agent.ts", "src/t3/map.ts", "src/t3/client.ts", "src/t3/models.ts", "src/t3/commands.ts", "src/t3/undo.ts", "src/t3/rewind.ts", "src/cursors.ts"];
 
 /** Variable names that hold T3 data in those files; reads on them (and chains after them) are checked. */
 const T3_HOLDERS = [

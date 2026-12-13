@@ -6,6 +6,7 @@ import * as acp from "@agentclientprotocol/sdk";
 import type * as acpUnstable from "@agentclientprotocol/sdk/unstable";
 
 import { debug, describeError, info, warn } from "./log.js";
+import { SessionCursors, anchorAt, cursorUpdate, parseCursorId, type AnchorEntity } from "./cursors.js";
 import { NoticeBoard } from "./notices.js";
 import { UpdateChecker, type UpdateCheckOptions } from "./update.js";
 import { ServerAuth } from "./t3/auth.js";
@@ -56,6 +57,7 @@ import {
 import type { RpcStream } from "./t3/socket.js";
 import { claimRejected, recordRejected, rejectedContext, withdrawRejected, type ClaimedRejected } from "./t3/rejected.js";
 import { outcomeReason, undoEdits, undoKey } from "./t3/undo.js";
+import { REWIND_FIELDS, isSettledRun, revertSteps, threadRuns, type ThreadRun } from "./t3/rewind.js";
 
 type RunOutcome = "completed" | "failed" | "cancelled";
 
@@ -371,6 +373,15 @@ export interface SessionState {
   watchGeneration: number;
   /** Set while a rewind runs: prompts and a second rewind wait for it to finish. */
   rewinding: boolean;
+  /** The positions the editor can fork or rewind at (top-level sessions, editors that take cursors). */
+  readonly cursors: SessionCursors;
+  /** The newest entity at the end of each settled run, and whether the run itself sent it. */
+  readonly runEnds: Map<string, { entity: AnchorEntity; owned: boolean }>;
+  /** Runs this adapter's own rewinds rolled back, so their events aren't taken for a rewind made in T3. */
+  readonly rolledBackByUs: Set<string>;
+  /** Runs T3 rolled back on its own, gathered for a moment before the editor hears of the rewind. */
+  readonly pendingRollback: Set<string>;
+  rollbackTimer: NodeJS.Timeout | undefined;
   /** File edits `/undo-edits` already took back: one key per T3 item and file, from `undoKey`. */
   readonly undoneEdits: Set<string>;
   /** Runs `/undo-edits` already went through, whether or not it could undo all their edits. */
@@ -451,6 +462,11 @@ function createSessionState(
     runsAtSleep: undefined,
     watchGeneration: 0,
     rewinding: false,
+    cursors: new SessionCursors(),
+    runEnds: new Map(),
+    rolledBackByUs: new Set(),
+    pendingRollback: new Set(),
+    rollbackTimer: undefined,
     undoneEdits: new Set(),
     undoneRuns: new Set(),
   };
@@ -481,6 +497,45 @@ export interface AgentOptions {
 
 const DEFAULT_IGNORE_REPLAYED_CHOICES_MS = 1_500;
 const DEFAULT_TITLE_SETTLE_MS = 5_000;
+/** How long a rewind waits for the runs it stopped to end. */
+const REWIND_STOP_MS = 15_000;
+const ROLLBACK_TIMEOUT_MS = 120_000;
+const FORK_VISIBLE_TIMEOUT_MS = 15_000;
+/** How long the run events of a rewind made in T3 are gathered before the editor hears of it. */
+const T3_ROLLBACK_SETTLE_MS = 150;
+
+const FORK_METHOD = "session/fork" satisfies typeof acpUnstable.AGENT_METHODS.session_fork;
+const REWIND_METHOD = "session/rewind" satisfies typeof acpUnstable.AGENT_METHODS.session_rewind;
+
+function pause(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function parseInitialize(params: unknown): acp.InitializeRequest {
+  if (!isObject(params) || typeof params.protocolVersion !== "number") throw new acp.RequestError(-32602, "initialize needs a protocolVersion.");
+  return params as unknown as acp.InitializeRequest;
+}
+
+/** The stable SDK doesn't know session/fork yet, so its params are checked here. */
+function parseFork(params: unknown): acpUnstable.ForkSessionRequest {
+  if (!isObject(params) || typeof params.sessionId !== "string" || typeof params.cwd !== "string") {
+    throw new acp.RequestError(-32602, "Forking a session needs a sessionId and a cwd.");
+  }
+  if (params.cursorId != null && typeof params.cursorId !== "string") throw new acp.RequestError(-32602, "cursorId must be a string.");
+  return {
+    sessionId: params.sessionId,
+    cwd: params.cwd,
+    ...(typeof params.cursorId === "string" ? { cursorId: params.cursorId } : {}),
+  };
+}
+
+/** The stable SDK doesn't know session/rewind yet, so its params are checked here. */
+function parseRewind(params: unknown): acpUnstable.RewindSessionRequest {
+  if (!isObject(params) || typeof params.sessionId !== "string" || typeof params.cursorId !== "string") {
+    throw new acp.RequestError(-32602, "Rewinding a session needs a sessionId and a cursorId.");
+  }
+  return { sessionId: params.sessionId, cursorId: params.cursorId };
+}
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
@@ -616,6 +671,10 @@ export class T3AcpAgent {
   private acceptsSubagents = false;
   /** The editor shows ACP forms (elicitation), so T3's questions can be answered there. */
   private acceptsForms = false;
+  /** The editor takes session cursors, so it can fork at a message. */
+  private acceptsCursors = false;
+  /** The editor also applies `session_rewound`, so it can rewind to a message. */
+  private acceptsRewind = false;
   private runningFetches = 0;
   /** Provider command lists by provider and folder, shared by sessions. */
   private readonly catalogs = new Map<string, { at: number; fetch: Promise<T3ProviderCatalog | undefined> }>();
@@ -659,7 +718,8 @@ export class T3AcpAgent {
 
   app(): acp.AgentApp {
     const app = acp.agent({ name: "t3-acp-adapter" });
-    app.onRequest(acp.methods.agent.initialize, (context) => this.initialize(context.params));
+    // Read as sent: the stable SDK's parser drops the unstable session cursor and rewind capabilities.
+    app.onRequest(acp.methods.agent.initialize, { parse: parseInitialize }, (context) => this.initialize(context.params));
     app.onRequest(acp.methods.agent.session.new, (context) => this.newSession(context.params, context.client));
     app.onRequest(acp.methods.agent.session.load, (context) => this.reopenSession(context.params, context.client, "replay"));
     app.onRequest(acp.methods.agent.session.resume, (context) => this.reopenSession(context.params, context.client, "absorb"));
@@ -668,6 +728,8 @@ export class T3AcpAgent {
     app.onRequest(acp.methods.agent.session.prompt, (context) => this.prompt(context.params));
     // session/set_title is still unstable in ACP; Lathe sends it to agents that list the `title` capability.
     app.onRequest(SET_TITLE_METHOD, { parse: parseSetTitle }, (context) => this.setTitle(context.params));
+    app.onRequest(FORK_METHOD, { parse: parseFork }, (context) => this.forkSession(context.params, context.client));
+    app.onRequest(REWIND_METHOD, { parse: parseRewind }, (context) => this.rewindSession(context.params));
     app.onRequest(acp.methods.agent.session.setConfigOption, (context) => this.setConfigOption(context.params));
     app.onNotification(acp.methods.agent.session.cancel, (context) => this.cancel(context.params));
     app.onNotification(LATHE_EDITS_REJECTED, { parse: parseLatheEditRejections }, (context) => this.editsRejected(context.params));
@@ -678,6 +740,9 @@ export class T3AcpAgent {
   private initialize(params: acp.InitializeRequest): acp.InitializeResponse {
     this.acceptsSubagents = params.clientCapabilities?.subagents != null;
     this.acceptsForms = params.clientCapabilities?.elicitation?.form != null;
+    const sessionCapabilities = (params.clientCapabilities as { session?: { cursors?: unknown; rewind?: unknown } } | undefined)?.session;
+    this.acceptsCursors = sessionCapabilities?.cursors != null;
+    this.acceptsRewind = this.acceptsCursors && sessionCapabilities?.rewind != null;
     // Every client hears about a newer adapter, once per version; the check never delays this reply.
     this.updateCheckDone = this.updateCheck.begin();
     // T3's version and protocol, for the notices about T3 changes; never delays this reply.
@@ -687,7 +752,7 @@ export class T3AcpAgent {
       agentCapabilities: {
         loadSession: true,
         promptCapabilities: { image: true, audio: false, embeddedContext: true },
-        sessionCapabilities: { list: {}, resume: {}, close: {}, title: {} } as acp.SessionCapabilities,
+        sessionCapabilities: { list: {}, resume: {}, close: {}, title: {}, fork: {} } as acp.SessionCapabilities,
         _meta: {
           [LATHE_EDIT_REJECTIONS]: true,
           // Older Lathe and Zed replay saved picks anyway; applyConfigOption ignores those.
@@ -1770,6 +1835,8 @@ export class T3AcpAgent {
         } else {
           this.mirrorEvent(session, value.event);
         }
+        // After the event's own updates, so a run's cursor follows everything the run sent.
+        this.afterRunEvent(session, value.event);
         continue;
       }
       if (value.kind === "unknown-event") {
@@ -1880,6 +1947,11 @@ export class T3AcpAgent {
             .map((item) => item as T3TurnItem);
     const views = new Map<string, TurnView>();
     session.muted = history === "absorb";
+    // A full replay rebuilds the session's cursors; one without replay announces none for its history.
+    if (session.subagent === undefined) session.cursors.reset();
+    /** Per run: the newest entity once its items are in, and its user message as the editor holds it. */
+    const runLast = new Map<string, AnchorEntity>();
+    const runUserItem = new Map<string, string>();
     try {
       for (const item of items) {
         const runId = typeof item.runId === "string" ? item.runId : undefined;
@@ -1890,12 +1962,18 @@ export class T3AcpAgent {
           view.runId = runId;
           views.set(key, view);
         }
+        const before = session.cursors.lastEntity;
         if (item.type === "user_message") this.mirrorUserMessage(session, view, item as T3TurnItem & { messageId?: unknown });
         else this.handleTurnItem(session, view, item);
+        if (runId === undefined) continue;
+        const after = session.cursors.lastEntity;
+        if (after !== undefined && after !== before) runLast.set(runId, after);
+        if (item.type === "user_message" && typeof item.id === "string" && !runUserItem.has(runId)) runUserItem.set(runId, item.id);
       }
     } finally {
       session.muted = false;
     }
+    if (session.subagent === undefined) this.historyCursors(session, projection, runLast, runUserItem, history === "replay");
     for (const [key, view] of views) {
       if (history === "replay") session.historyViews.push(view);
       if (key === "history") continue;
@@ -2099,6 +2177,7 @@ export class T3AcpAgent {
         return undefined;
       }),
     );
+    if (session.subagent === undefined) session.cursors.noteUpdate({ sessionUpdate: "user_message_chunk", messageId });
     images.forEach((image, index) => {
       session.notifications = session.notifications.then(async () => {
         if (session.closed) return;
@@ -2811,7 +2890,10 @@ export class T3AcpAgent {
 
   /** Updates go out in order per session, including ones sent between prompts. */
   private notifyUpdate(session: SessionState, update: acp.SessionUpdate): void {
-    if (session.muted || session.closed) return;
+    if (session.closed) return;
+    // Muted history (session/resume) is what the editor already holds, so it counts for cursor anchors too.
+    if (session.subagent === undefined) session.cursors.noteUpdate(update);
+    if (session.muted) return;
     const notification: acp.SessionNotification = { sessionId: session.sessionId, update };
     session.notifications = session.notifications
       // Updates queued before the session closed are dropped too.
@@ -2901,6 +2983,310 @@ export class T3AcpAgent {
     for (const filePath of unknown) found.created.delete(filePath);
     found.unknown = [...unknown];
     return found;
+  }
+
+  /** Sends a cursor update, to editors that take cursors. */
+  private sendCursorUpdate(session: SessionState, update: acpUnstable.SessionUpdate): void {
+    if (!this.acceptsCursors) return;
+    this.notifyUpdate(session, update as unknown as acp.SessionUpdate);
+  }
+
+  /**
+   * After a run event: a settled run gets a cursor after its last entity (the end of the session at
+   * that point), a continuation run takes rewind off the cursor before it, and a run T3 rolled back
+   * on its own starts the editor's copy of that rewind.
+   */
+  private afterRunEvent(session: SessionState, event: Record<string, unknown>): void {
+    if (session.subagent !== undefined || (event.type !== "run.created" && event.type !== "run.updated")) return;
+    const payload = event.payload;
+    if (!isObject(payload) || typeof payload.id !== "string" || typeof payload.status !== "string") return;
+    const runId = payload.id;
+    const userMessageId = typeof payload.userMessageId === "string" ? payload.userMessageId : undefined;
+    if (payload.status === "rolled_back") {
+      if (!session.rolledBackByUs.has(runId)) this.noteT3Rollback(session, runId);
+      return;
+    }
+    if (event.type === "run.created" && userMessageId !== undefined) {
+      // A run continuing an earlier message (such as after a background task) can't be cut before.
+      for (const [otherId] of session.runEnds) {
+        const cursor = session.cursors.currentFor(otherId);
+        if (cursor !== undefined && cursor.rewind && cursor.userMessageId === userMessageId) {
+          cursor.rewind = false;
+          this.sendCursorUpdate(session, cursorUpdate(cursor, false));
+        }
+      }
+    }
+    if (!isSettledRun(payload.status) || session.runEnds.has(runId)) return;
+    const entity = session.cursors.lastEntity;
+    if (entity === undefined) return;
+    const cursor = session.cursors.add(runId, userMessageId, anchorAt(entity, "after"), { fork: true, rewind: this.acceptsRewind });
+    if (cursor === null) return;
+    session.runEnds.set(runId, { entity, owned: cursor.anchorOwned });
+    this.sendCursorUpdate(session, cursorUpdate(cursor, true));
+  }
+
+  /**
+   * The cursors of a thread's history, once it is replayed: after each settled run, anchored before
+   * the next message where the editor holds it (where it offers to edit that message), else after
+   * the run's last entity; and one before the first message, to rewind everything. Without a replay
+   * only the runs' ends are taken in, for later cursors and rewinds.
+   */
+  private historyCursors(
+    session: SessionState,
+    projection: Record<string, unknown>,
+    runLast: ReadonlyMap<string, AnchorEntity>,
+    runUserItem: ReadonlyMap<string, string>,
+    announce: boolean,
+  ): void {
+    const runs = threadRuns(projection).filter((run) => run.status !== "rolled_back");
+    session.runEnds.clear();
+    let end: { entity: AnchorEntity; owned: boolean } | undefined;
+    for (const run of runs) {
+      const own = runLast.get(run.id);
+      end = own !== undefined ? { entity: own, owned: true } : end === undefined ? undefined : { entity: end.entity, owned: false };
+      if (end !== undefined && isSettledRun(run.status)) session.runEnds.set(run.id, end);
+    }
+    if (!announce || !this.acceptsCursors) return;
+    const first = runs[0];
+    const firstItem = first === undefined ? undefined : runUserItem.get(first.id);
+    if (this.acceptsRewind && first !== undefined && firstItem !== undefined) {
+      const cursor = session.cursors.add(undefined, first.userMessageId, anchorAt({ type: "user_message", messageId: firstItem }, "before"), { fork: false, rewind: true }, true);
+      if (cursor !== null) this.sendCursorUpdate(session, cursorUpdate(cursor, true));
+    }
+    runs.forEach((run, index) => {
+      const runEnd = session.runEnds.get(run.id);
+      if (runEnd === undefined) return;
+      const next: ThreadRun | undefined = runs[index + 1];
+      const continued = next !== undefined && next.userMessageId === run.userMessageId;
+      const nextItem = next === undefined || continued ? undefined : runUserItem.get(next.id);
+      const anchor = nextItem !== undefined ? anchorAt({ type: "user_message", messageId: nextItem }, "before") : anchorAt(runEnd.entity, "after");
+      const cursor = session.cursors.add(run.id, run.userMessageId, anchor, { fork: true, rewind: this.acceptsRewind && !continued }, nextItem !== undefined || runEnd.owned);
+      if (cursor !== null) this.sendCursorUpdate(session, cursorUpdate(cursor, true));
+    });
+  }
+
+  /** session/rewind: rolls the T3 thread back to just after the cursor's run (or to its start). */
+  private async rewindSession(params: acpUnstable.RewindSessionRequest): Promise<acpUnstable.RewindSessionResponse> {
+    const session = this.sessions.get(params.sessionId);
+    if (session === undefined || session.closed) throw new acp.RequestError(-32602, `Unknown session ${params.sessionId}.`);
+    if (session.subagent !== undefined) throw new acp.RequestError(-32602, "A T3 subagent is rewound with its parent thread.");
+    if (!this.acceptsRewind) throw new acp.RequestError(-32602, "No cursor of this session accepts session/rewind.");
+    const parsed = parseCursorId(params.cursorId);
+    const known = session.cursors.get(params.cursorId);
+    if (parsed === null || session.cursors.isInvalid(params.cursorId) || (known !== undefined && !known.rewind)) {
+      throw new acp.RequestError(-32602, `Cursor ${params.cursorId} doesn't accept session/rewind.`);
+    }
+    if (session.rewinding) throw new acp.RequestError(-32603, "A rewind of this thread is already running.");
+    session.rewinding = true;
+    try {
+      await session.ready;
+      this.ensureOpen(session);
+      let removed: ThreadRun[] = [];
+      if (session.threadId !== undefined) {
+        const threadId = session.threadId;
+        await this.stopForRewind(session);
+        const projection = await this.client.threadProjection(threadId, REWIND_FIELDS);
+        this.ensureOpen(session);
+        const runs = threadRuns(projection).filter((run) => run.status !== "rolled_back");
+        const keptIndex = parsed.runId === undefined ? -1 : runs.findIndex((run) => run.id === parsed.runId);
+        if (parsed.runId !== undefined && (keptIndex < 0 || !isSettledRun(runs[keptIndex]!.status))) {
+          throw new acp.RequestError(-32602, `Cursor ${params.cursorId} names a T3 run that is no longer in the thread.`);
+        }
+        removed = runs.slice(keptIndex + 1);
+        const firstRemoved = removed[0];
+        if (firstRemoved !== undefined) {
+          const step = revertSteps(projection).find((candidate) => candidate.runId === firstRemoved.id && candidate.previousRunId === parsed.runId);
+          if (step === undefined) {
+            throw new acp.RequestError(-32602, "T3 can't rewind to this point: the message after it continues an earlier one, or T3 kept no checkpoint there.");
+          }
+          for (const run of removed) session.rolledBackByUs.add(run.id);
+          info(`rewinding T3 thread ${threadId} to before message ${step.userMessageId}`);
+          let commandId: string;
+          try {
+            commandId = await this.client.rollbackThread(threadId, step.scopeId, step.checkpointId, false);
+          } catch (error) {
+            throw new acp.RequestError(-32603, describeError(error));
+          }
+          await this.waitForRollback(session, threadId, step.runId, commandId);
+        }
+      } else if (parsed.runId !== undefined) {
+        throw new acp.RequestError(-32602, `Cursor ${params.cursorId} names a T3 run that is no longer in the thread.`);
+      }
+      this.applyRewind(session, parsed.runId, new Set(removed.map((run) => run.id)), params.cursorId);
+      await session.notifications;
+      return {};
+    } finally {
+      session.rewinding = false;
+    }
+  }
+
+  /** A rewind cancels the session's work first: the editor's prompt, then any other T3 run. */
+  private async stopForRewind(session: SessionState): Promise<void> {
+    const busy = () => session.active !== undefined || [...session.runs.values()].some((status) => isActiveRunStatus(status));
+    if (!busy()) return;
+    if (session.active !== undefined) this.cancel({ sessionId: session.sessionId });
+    if ([...session.runs.values()].some((status) => isActiveRunStatus(status)) && session.threadId !== undefined) {
+      await this.client.stopThread(session.threadId).catch((error: unknown) => warn(`could not stop the T3 thread: ${describeError(error)}`));
+    }
+    const deadline = Date.now() + REWIND_STOP_MS;
+    while (busy() && !session.closed && Date.now() < deadline) await pause(50);
+    this.ensureOpen(session);
+    if (busy()) throw new acp.RequestError(-32603, "The T3 run didn't stop in time; try the rewind again.");
+  }
+
+  /** T3 applies a rewind after accepting it; done once the message's run is rolled back. */
+  private async waitForRollback(session: SessionState, threadId: string, runId: string, commandId: string): Promise<void> {
+    const deadline = Date.now() + ROLLBACK_TIMEOUT_MS;
+    for (;;) {
+      this.ensureOpen(session);
+      // T3 already took the rewind, so a dropped connection is retried rather than reported as a failure.
+      const projection = await this.client.threadProjection(threadId, ["runs"]).catch((error: unknown) => {
+        debug(`could not check the rewind: ${describeError(error)}`);
+        return undefined;
+      });
+      if (isObject(projection)) {
+        const failure = isObject(projection.thread) ? projection.thread.rollbackFailure : undefined;
+        if (isObject(failure) && failure.requestId === commandId) {
+          throw new acp.RequestError(-32603, typeof failure.message === "string" ? failure.message : "T3 couldn't rewind the thread.");
+        }
+        const runs = Array.isArray(projection.runs) ? projection.runs : [];
+        if (runs.some((run) => isObject(run) && run.id === runId && run.status === "rolled_back")) return;
+      }
+      if (Date.now() >= deadline) throw new acp.RequestError(-32603, "Timed out waiting for T3 to rewind the thread.");
+      await pause(this.options.rollbackPollMs ?? 250);
+    }
+  }
+
+  /**
+   * The editor's side of a rewind to just after `keptRunId` (undefined: the start): cursors the cut
+   * leaves without their run are cleared, `session_rewound` names the cursor of the cut, and the
+   * position gets a new cursor, since the rewind invalidated the old one.
+   */
+  private applyRewind(session: SessionState, keptRunId: string | undefined, removed: ReadonlySet<string>, cursorId: string): void {
+    for (const runId of removed) {
+      session.runEnds.delete(runId);
+      session.runs.delete(runId);
+    }
+    const end = keptRunId === undefined ? undefined : session.runEnds.get(keptRunId);
+    const kept = keptRunId === undefined ? undefined : session.cursors.currentFor(keptRunId);
+    for (const outliving of session.cursors.rewound(keptRunId, removed, end?.entity)) {
+      this.sendCursorUpdate(session, { sessionUpdate: "cursor_update", cursorId: outliving.id, capabilities: null } as acpUnstable.SessionUpdate);
+    }
+    session.cursors.invalidate(cursorId);
+    this.sendCursorUpdate(session, { sessionUpdate: "session_rewound", cursorId } as acpUnstable.SessionUpdate);
+    if (keptRunId !== undefined && end !== undefined) {
+      const cursor = session.cursors.add(keptRunId, kept?.userMessageId, anchorAt(end.entity, "after"), { fork: true, rewind: this.acceptsRewind }, end.owned);
+      if (cursor !== null) this.sendCursorUpdate(session, cursorUpdate(cursor, true));
+    }
+  }
+
+  /** A run rolled back by a rewind made in T3 itself; the editor hears once all its runs are in. */
+  private noteT3Rollback(session: SessionState, runId: string): void {
+    if (!this.acceptsRewind || session.threadId === undefined) return;
+    session.pendingRollback.add(runId);
+    if (session.rollbackTimer !== undefined) return;
+    const timer = setTimeout(() => {
+      session.rollbackTimer = undefined;
+      void this.mirrorT3Rollback(session).catch((error: unknown) => debug(`could not follow T3's rewind: ${describeError(error)}`));
+    }, T3_ROLLBACK_SETTLE_MS);
+    timer.unref();
+    session.rollbackTimer = timer;
+  }
+
+  /** Cuts the editor's copy where T3 rewound the thread, at the cursor after the last run it kept. */
+  private async mirrorT3Rollback(session: SessionState): Promise<void> {
+    if (session.closed || session.threadId === undefined || session.pendingRollback.size === 0) return;
+    if (session.rewinding) {
+      this.noteT3Rollback(session, [...session.pendingRollback][0]!);
+      return;
+    }
+    const pending = new Set(session.pendingRollback);
+    session.pendingRollback.clear();
+    const runs = threadRuns(await this.client.threadProjection(session.threadId, ["runs"]));
+    if (session.closed) return;
+    const cutAt = Math.min(...runs.filter((run) => pending.has(run.id)).map((run) => run.ordinal));
+    if (!Number.isFinite(cutAt)) return;
+    const kept = runs.filter((run) => run.ordinal < cutAt && run.status !== "rolled_back").at(-1);
+    const removed = new Set(runs.filter((run) => run.ordinal >= cutAt).map((run) => run.id));
+    const cursor = session.cursors.currentFor(kept?.id);
+    if (cursor === undefined) {
+      debug("T3 rewound the thread to a point the editor holds no cursor for; its copy stays until reopened");
+      return;
+    }
+    info(`T3 rewound thread ${session.threadId}; cutting the editor's copy after ${kept?.id ?? "the start"}`);
+    this.applyRewind(session, kept?.id, removed, cursor.id);
+  }
+
+  /** session/fork: a new T3 thread with the source's history through the cursor's run. */
+  private async forkSession(params: acpUnstable.ForkSessionRequest, client: acp.AgentContext): Promise<acpUnstable.ForkSessionResponse> {
+    try {
+      return await this.fork(params, client);
+    } catch (error) {
+      if (error instanceof acp.RequestError) throw error;
+      throw new acp.RequestError(-32603, describeError(error));
+    }
+  }
+
+  private async fork(params: acpUnstable.ForkSessionRequest, client: acp.AgentContext): Promise<acpUnstable.ForkSessionResponse> {
+    const live = this.sessions.get(params.sessionId);
+    if (live?.subagent !== undefined) throw new acp.RequestError(-32602, "A T3 subagent can't be forked on its own.");
+    const cursorId = params.cursorId ?? undefined;
+    let wanted: string | undefined;
+    if (cursorId !== undefined) {
+      const parsed = parseCursorId(cursorId);
+      const known = live?.cursors.get(cursorId);
+      if (parsed === null || parsed.runId === undefined || live?.cursors.isInvalid(cursorId) === true || (known !== undefined && !known.fork)) {
+        throw new acp.RequestError(-32602, `Cursor ${cursorId} doesn't accept session/fork.`);
+      }
+      wanted = parsed.runId;
+    }
+    if (live !== undefined) await live.ready;
+    const threadId = live !== undefined ? live.threadId : params.sessionId;
+    const shell = await this.client.shell();
+    const thread = threadId === undefined ? undefined : shell.threads.find((candidate) => candidate.id === threadId && candidate.deletedAt == null);
+    let runId: string | undefined;
+    if (thread !== undefined) {
+      const runs = threadRuns(await this.client.threadProjection(thread.id, ["runs"])).filter((run) => run.status !== "rolled_back");
+      if (wanted !== undefined) {
+        const run = runs.find((candidate) => candidate.id === wanted);
+        if (run === undefined || !isSettledRun(run.status)) throw new acp.RequestError(-32602, `Cursor ${cursorId} names a T3 run that is no longer in the thread.`);
+        runId = run.id;
+      } else {
+        // Without a cursor: through the last run that has ended.
+        runId = runs.filter((run) => isSettledRun(run.status)).at(-1)?.id;
+      }
+    } else if (wanted !== undefined) {
+      throw new acp.RequestError(-32602, `Cursor ${cursorId} names a T3 run that is no longer in the thread.`);
+    } else if (live === undefined) {
+      throw new acp.RequestError(-32602, `Unknown session ${params.sessionId}.`);
+    }
+    if (thread === undefined || runId === undefined) {
+      // Nothing to copy yet: the fork is a new, empty session.
+      const response = await this.createSession({ cwd: params.cwd, mcpServers: [] }, client);
+      this.announceSession(response.sessionId);
+      return { sessionId: response.sessionId, ...(response.configOptions === undefined ? {} : { configOptions: response.configOptions as acpUnstable.SessionConfigOption[] }) };
+    }
+    const targetThreadId = randomUUID();
+    const title = live?.title ?? thread.title;
+    info(`forking T3 thread ${thread.id} after run ${runId} into ${targetThreadId}`);
+    await this.client.forkThread(thread.id, targetThreadId, runId, typeof title === "string" && title !== "" ? `${title} (fork)` : undefined);
+    // The new session opens now, and session/load needs T3 to list it.
+    const deadline = Date.now() + FORK_VISIBLE_TIMEOUT_MS;
+    const listed = () =>
+      this.client.shell().then(
+        (next) => next.threads.some((candidate) => candidate.id === targetThreadId),
+        () => false,
+      );
+    while (!(await listed())) {
+      if (this.closed) throw new acp.RequestError(-32603, "The adapter is shutting down.");
+      if (Date.now() >= deadline) throw new acp.RequestError(-32603, "T3 created the fork, but it didn't show up in time. Open it from the session list.");
+      await pause(this.options.rollbackPollMs ?? 250);
+    }
+    this.listShell = undefined;
+    // Active at once, as session/new is; the editor replays it with session/load to show its history.
+    const response = await this.reopen({ sessionId: targetThreadId, cwd: params.cwd, mcpServers: [] }, client, "absorb");
+    this.announceSession(targetThreadId);
+    return { sessionId: targetThreadId, ...(response.configOptions == null ? {} : { configOptions: response.configOptions as acpUnstable.SessionConfigOption[] }) };
   }
 
   private ensureOpen(session: SessionState): void {

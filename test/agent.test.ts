@@ -5,6 +5,7 @@ import path from "node:path";
 import { test } from "node:test";
 
 import * as acp from "@agentclientprotocol/sdk";
+import * as acpUnstable from "@agentclientprotocol/sdk/unstable";
 
 import { T3AcpAgent, type T3Api } from "../src/agent.js";
 import type { GitRunner, UpdateCheckOptions } from "../src/update.js";
@@ -62,6 +63,8 @@ class FakeT3 {
   dropBeforeSnapshot = 0;
   holdSnapshot = false;
   onDispatch: (messageId: string, queue: boolean) => void = () => {};
+  /** What T3 does once it accepted an interrupt; by default nothing more. */
+  onInterrupt: (runId: string) => void = () => {};
   projectDefault: Record<string, unknown> | null = null;
   settings: Record<string, unknown> = { defaultModelSelection: { instanceId: "claudeAgent", model: "test-model" } };
   readonly created: Array<Record<string, unknown>> = [];
@@ -177,6 +180,7 @@ class FakeT3 {
       },
       interruptRun: async (threadId: string, runId: string) => {
         this.interrupted.push({ threadId, runId });
+        queueMicrotask(() => this.onInterrupt(runId));
       },
       stopSubagent: async (threadId: string, runId: string, subagentId: string) => {
         this.stoppedSubagents.push({ threadId, runId, subagentId });
@@ -282,11 +286,13 @@ async function withAgent(
     subagents?: boolean;
     forms?: boolean;
     clientVersion?: string;
+    /** The editor takes session cursors ("fork"), and also session_rewound ("rewind"). */
+    cursors?: "fork" | "rewind";
     /** Injected so tests never reach the network or the real checkout; disabled by default. */
     updateCheck?: UpdateCheckOptions;
   } = {},
 ): Promise<void> {
-  const { subagents, forms, clientVersion, updateCheck, ...agentOptions } = options;
+  const { subagents, forms, clientVersion, cursors, updateCheck, ...agentOptions } = options;
   const agent = new T3AcpAgent(
     {
       ignoreReplayedChoicesMs: 0,
@@ -307,7 +313,9 @@ async function withAgent(
     formsWithdrawn: 0,
     formAnswer: () => ({ action: "cancel" }),
   };
-  const app = acp.client({ name: "test-editor" });
+  // Editors taking cursors run ACP's unstable schema (the stable client refuses cursor updates), so
+  // they get the unstable client, which reaches the adapter over a stream as a real editor does.
+  const app = cursors === undefined ? acp.client({ name: "test-editor" }) : (acpUnstable.client({ name: "test-editor" }) as unknown as ReturnType<typeof acp.client>);
   app.onNotification(acp.methods.client.session.update, (context) => {
     const update = context.params.update;
     if (update.sessionUpdate === "available_commands_update") editor.menus.push(update);
@@ -329,17 +337,27 @@ async function withAgent(
     return editor.formAnswer(context.params, context.signal);
   });
   try {
-    await app.connectWith(agent.app(), async (context) => {
+    let target: Parameters<typeof app.connectWith>[0] = agent.app();
+    let agentConnection: { close(): void } | undefined;
+    if (cursors !== undefined) {
+      const toAgent = new TransformStream<Uint8Array, Uint8Array>();
+      const toEditor = new TransformStream<Uint8Array, Uint8Array>();
+      agentConnection = agent.app().connect(acp.ndJsonStream(toEditor.writable, toAgent.readable));
+      target = acp.ndJsonStream(toAgent.writable, toEditor.readable) as unknown as typeof target;
+    }
+    await app.connectWith(target, async (context) => {
       await context.request(acp.methods.agent.initialize, {
         protocolVersion: 1,
         clientInfo: { name: "test-editor", version: clientVersion ?? "1.0.0" },
         clientCapabilities: {
           ...(subagents === true ? { subagents: {} } : {}),
           ...(forms === true ? { elicitation: { form: {} } } : {}),
+          ...(cursors === undefined ? {} : { session: { cursors: {}, ...(cursors === "rewind" ? { rewind: {} } : {}) } }),
         },
       });
       await body(context, editor, agent);
     });
+    agentConnection?.close();
   } finally {
     agent.close();
   }
@@ -3479,3 +3497,211 @@ test("/undo-edits waits for T3 to finish its run", async () => {
   });
 });
 
+/** The cursor updates and rewinds the editor got for a session, in order. */
+function cursorEvents(editor: Editor, sessionId: string): Array<Record<string, unknown>> {
+  return updatesFor(editor, sessionId)
+    .map((update) => update as unknown as Record<string, unknown>)
+    .filter((update) => update.sessionUpdate === "cursor_update" || update.sessionUpdate === "session_rewound");
+}
+
+function rewind(context: acp.ClientContext, sessionId: string, cursorId: string): Promise<unknown> {
+  return context.request("session/rewind", { sessionId, cursorId });
+}
+
+function fork(context: acp.ClientContext, fake: FakeT3, sessionId: string, cursorId?: string): Promise<{ sessionId: string }> {
+  return context.request("session/fork", { sessionId, cwd: fake.workspace, mcpServers: [], ...(cursorId === undefined ? {} : { cursorId }) }) as Promise<{ sessionId: string }>;
+}
+
+const rejectsWith = (code: number) => (error: { code?: number }) => error.code === code;
+
+test("a replayed thread announces a cursor after each run and one before the first message", async () => {
+  const fake = new FakeT3();
+  revertableThread(fake);
+  await withAgent(
+    fake,
+    async (context, editor) => {
+      await loadRevertThread(context, fake);
+      assert.deepEqual(cursorEvents(editor, "t-rev"), [
+        { sessionUpdate: "cursor_update", cursorId: "t3:start", capabilities: { rewind: {} }, anchor: { type: "user_message", messageId: "u-1", position: "before" } },
+        { sessionUpdate: "cursor_update", cursorId: "t3:run-1", capabilities: { fork: {}, rewind: {} }, anchor: { type: "user_message", messageId: "u-2", position: "before" } },
+        { sessionUpdate: "cursor_update", cursorId: "t3:run-2", capabilities: { fork: {}, rewind: {} }, anchor: { type: "user_message", messageId: "u-3", position: "before" } },
+        { sessionUpdate: "cursor_update", cursorId: "t3:run-3", capabilities: { fork: {}, rewind: {} }, anchor: { type: "user_message", messageId: "u-3", position: "after" } },
+      ]);
+      // Each cursor follows the message it is anchored to.
+      const updates = updatesFor(editor, "t-rev") as unknown as Array<Record<string, unknown>>;
+      const firstCursor = updates.findIndex((update) => update.sessionUpdate === "cursor_update");
+      assert.ok(updates.slice(0, firstCursor).some((update) => update.messageId === "u-3"));
+    },
+    { cursors: "rewind" },
+  );
+});
+
+test("cursors go only to editors that take them, rewind only to those that apply rewinds, and fork is advertised", async () => {
+  for (const cursors of [undefined, "fork"] as const) {
+    const fake = new FakeT3();
+    revertableThread(fake);
+    await withAgent(
+      fake,
+      async (context, editor) => {
+        const response = await context.request(acp.methods.agent.initialize, { protocolVersion: 1, clientCapabilities: cursors === undefined ? {} : { session: { cursors: {} } } as never });
+        assert.deepEqual((response.agentCapabilities?.sessionCapabilities as Record<string, unknown> | undefined)?.fork, {});
+        await loadRevertThread(context, fake);
+        const events = cursorEvents(editor, "t-rev");
+        if (cursors === undefined) assert.deepEqual(events, []);
+        else {
+          assert.deepEqual(events.map((event) => event.cursorId), ["t3:run-1", "t3:run-2", "t3:run-3"], "no start cursor: it only rewinds");
+          assert.ok(events.every((event) => JSON.stringify(event.capabilities) === JSON.stringify({ fork: {} })));
+          await assert.rejects(rewind(context, "t-rev", "t3:run-1"), rejectsWith(-32602));
+        }
+      },
+      cursors === undefined ? {} : { cursors },
+    );
+  }
+});
+
+test("a rewind rolls T3 back to before the next message, then tells the editor and offers the position again", async () => {
+  const fake = new FakeT3();
+  revertableThread(fake);
+  await withAgent(
+    fake,
+    async (context, editor) => {
+      await loadRevertThread(context, fake);
+      const before = cursorEvents(editor, "t-rev").length;
+      assert.deepEqual(await rewind(context, "t-rev", "t3:run-1"), {});
+      assert.deepEqual(fake.rollbacks.map(({ checkpointId, restoreFiles }) => ({ checkpointId, restoreFiles })), [{ checkpointId: "cp-1", restoreFiles: false }], "files stay, as ACP's rewind asks");
+      assert.deepEqual(cursorEvents(editor, "t-rev").slice(before), [
+        { sessionUpdate: "session_rewound", cursorId: "t3:run-1" },
+        { sessionUpdate: "cursor_update", cursorId: "t3:run-1:1", capabilities: { fork: {}, rewind: {} }, anchor: { type: "user_message", messageId: "u-1", position: "after" } },
+      ]);
+      // The cut cursor and those of the removed runs are gone.
+      for (const cursorId of ["t3:run-1", "t3:run-2", "t3:run-3"]) await assert.rejects(rewind(context, "t-rev", cursorId), rejectsWith(-32602));
+      await assert.rejects(rewind(context, "t-rev", "t3:nope"), rejectsWith(-32602));
+      await assert.rejects(rewind(context, "t-rev", "not-ours"), rejectsWith(-32602));
+    },
+    { cursors: "rewind" },
+  );
+});
+
+test("rewinding to the start empties the thread, and at the end changes nothing in T3", async () => {
+  const fake = new FakeT3();
+  revertableThread(fake);
+  await withAgent(
+    fake,
+    async (context, editor) => {
+      await loadRevertThread(context, fake);
+      const before = cursorEvents(editor, "t-rev").length;
+      await rewind(context, "t-rev", "t3:run-3");
+      assert.equal(fake.rollbacks.length, 0, "nothing after the last run to roll back");
+      assert.deepEqual(cursorEvents(editor, "t-rev").slice(before).map((event) => [event.sessionUpdate, event.cursorId]), [
+        ["session_rewound", "t3:run-3"],
+        ["cursor_update", "t3:run-3:1"],
+      ]);
+      await rewind(context, "t-rev", "t3:start");
+      assert.equal(fake.rollbacks[0]?.checkpointId, "cp-0");
+      assert.deepEqual(cursorEvents(editor, "t-rev").at(-1), { sessionUpdate: "session_rewound", cursorId: "t3:start" });
+    },
+    { cursors: "rewind" },
+  );
+});
+
+test("a live run ends with a cursor after its reply, before the prompt's response", async () => {
+  const fake = new FakeT3();
+  await withAgent(
+    fake,
+    async (context, editor) => {
+      const sessionId = await newSession(context, fake);
+      runOnDispatch(fake, "run-1", () => {
+        fake.item("run-1", { id: "reply-1", type: "assistant_message", text: "Hello." });
+        fake.emit({ type: "run.updated", payload: { id: "run-1", userMessageId: "m", status: "completed" } });
+      });
+      const response = prompt(context, sessionId, "hi");
+      let cursorsAtResponse = -1;
+      void response.then(() => {
+        cursorsAtResponse = cursorEvents(editor, sessionId).length;
+      });
+      await response;
+      assert.equal(cursorsAtResponse, 1, "the cursor arrived before the response");
+      const [cursor] = cursorEvents(editor, sessionId);
+      assert.deepEqual(cursor, { sessionUpdate: "cursor_update", cursorId: "t3:run-1", capabilities: { fork: {}, rewind: {} }, anchor: { type: "agent_message", messageId: "reply-1", position: "after" } });
+      // A run continuing the same message can't be cut before.
+      fake.emit({ type: "run.created", payload: { id: "run-2", userMessageId: "m", status: "running" } });
+      await waitFor(() => cursorEvents(editor, sessionId).length === 2);
+      assert.deepEqual(cursorEvents(editor, sessionId)[1], { sessionUpdate: "cursor_update", cursorId: "t3:run-1", capabilities: { fork: {} } });
+    },
+    { cursors: "rewind" },
+  );
+});
+
+test("a rewind while the editor's prompt runs cancels it first", async () => {
+  const fake = new FakeT3();
+  revertableThread(fake);
+  await withAgent(
+    fake,
+    async (context, editor) => {
+      await loadRevertThread(context, fake);
+      runOnDispatch(fake, "run-4", () => {
+        fake.item("run-4", { id: "reply-4", type: "assistant_message", text: "Working..." });
+      });
+      fake.onInterrupt = (runId) => fake.emit({ type: "run.updated", payload: { id: runId, status: "interrupted" } });
+      const running = prompt(context, "t-rev", "more");
+      await waitFor(() => updatesFor(editor, "t-rev").some((update) => (update as { messageId?: string }).messageId === "reply-4"));
+      await rewind(context, "t-rev", "t3:run-2");
+      assert.equal((await running).stopReason, "cancelled");
+      assert.deepEqual(fake.interrupted.map((entry) => entry.runId), ["run-4"]);
+      assert.equal(fake.rollbacks[0]?.checkpointId, "cp-2");
+      assert.ok(cursorEvents(editor, "t-rev").some((event) => event.sessionUpdate === "session_rewound" && event.cursorId === "t3:run-2"));
+    },
+    { cursors: "rewind" },
+  );
+});
+
+test("a rewind made in T3 cuts the editor's copy at the cursor after the last run kept", async () => {
+  const fake = new FakeT3();
+  revertableThread(fake);
+  await withAgent(
+    fake,
+    async (context, editor) => {
+      await loadRevertThread(context, fake);
+      for (const run of fake.projection.runs as Array<Record<string, unknown>>) if ((run.ordinal as number) > 1) run.status = "rolled_back";
+      fake.emit({ type: "run.updated", payload: { id: "run-2", userMessageId: "msg-2", status: "rolled_back" } });
+      fake.emit({ type: "run.updated", payload: { id: "run-3", userMessageId: "msg-3", status: "rolled_back" } });
+      await waitFor(() => cursorEvents(editor, "t-rev").some((event) => event.sessionUpdate === "session_rewound"));
+      const rewound = cursorEvents(editor, "t-rev").filter((event) => event.sessionUpdate === "session_rewound");
+      assert.deepEqual(rewound, [{ sessionUpdate: "session_rewound", cursorId: "t3:run-1" }], "one cut for the whole rewind");
+      await waitFor(() => cursorEvents(editor, "t-rev").at(-1)?.cursorId === "t3:run-1:1");
+    },
+    { cursors: "rewind" },
+  );
+});
+
+test("a fork copies the thread through the cursor's run, or the last run without one, into a session that is open at once", async () => {
+  const fake = new FakeT3();
+  revertableThread(fake);
+  await withAgent(
+    fake,
+    async (context) => {
+      await loadRevertThread(context, fake);
+      const atCursor = await fork(context, fake, "t-rev", "t3:run-2");
+      assert.deepEqual(fake.forks[0], { sourceThreadId: "t-rev", targetThreadId: atCursor.sessionId, runId: "run-2", title: "Rewind me (fork)" });
+      const atEnd = await fork(context, fake, "t-rev");
+      assert.equal(fake.forks[1]?.runId, "run-3");
+      assert.notEqual(atEnd.sessionId, atCursor.sessionId);
+      await assert.rejects(fork(context, fake, "t-rev", "t3:start"), rejectsWith(-32602));
+      await assert.rejects(fork(context, fake, "t-rev", "t3:gone"), rejectsWith(-32602));
+      // The fork takes prompts right away.
+      fake.onDispatch = (id) => fake.emit({ type: "run.created", payload: { id: "run-f", userMessageId: id, status: "completed" } });
+      assert.equal((await prompt(context, atEnd.sessionId, "carry on")).stopReason, "end_turn");
+    },
+    { cursors: "rewind" },
+  );
+});
+
+test("forking a session that has no T3 thread yet opens an empty session", async () => {
+  const fake = new FakeT3();
+  await withAgent(fake, async (context) => {
+    const sessionId = await newSession(context, fake);
+    const forked = await fork(context, fake, sessionId);
+    assert.notEqual(forked.sessionId, sessionId);
+    assert.deepEqual(fake.forks, []);
+  });
+});
