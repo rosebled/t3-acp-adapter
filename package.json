@@ -23,7 +23,7 @@
     "check-t3": "npm run compile && node dist/scripts/check-t3.js"
   },
   "dependencies": {
-    "@agentclientprotocol/sdk": "^2.12.1"
+    "@agentclientprotocol/sdk": "^2.15.0"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
