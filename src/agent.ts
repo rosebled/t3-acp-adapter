@@ -6,7 +6,7 @@ import * as acp from "@agentclientprotocol/sdk";
 import type * as acpUnstable from "@agentclientprotocol/sdk/unstable";
 
 import { debug, describeError, info, warn } from "./log.js";
-import { SessionCursors, anchorAt, cursorUpdate, parseCursorId, type AnchorEntity } from "./cursors.js";
+import { SessionCursors, anchorAt, cursorUpdate, parseCursorId, type AnchorEntity, type CursorEntry } from "./cursors.js";
 import { NoticeBoard } from "./notices.js";
 import { UpdateChecker, type UpdateCheckOptions } from "./update.js";
 import { ServerAuth } from "./t3/auth.js";
@@ -57,7 +57,7 @@ import {
 import type { RpcStream } from "./t3/socket.js";
 import { claimRejected, recordRejected, rejectedContext, withdrawRejected, type ClaimedRejected } from "./t3/rejected.js";
 import { outcomeReason, undoEdits, undoKey } from "./t3/undo.js";
-import { REWIND_FIELDS, isSettledRun, revertSteps, threadRuns, type ThreadRun } from "./t3/rewind.js";
+import { REWIND_FIELDS, isActiveTaskStatus, isSettledRun, revertSteps, threadRuns, workingTasks, type RevertStep, type ThreadRun, type WorkingTask } from "./t3/rewind.js";
 
 type RunOutcome = "completed" | "failed" | "cancelled";
 
@@ -242,7 +242,9 @@ export interface AgentEdits {
 export interface SubagentLink {
   readonly parent: SessionState;
   readonly subagentId: string;
-  /** The parent run that started the task; `subagent.stop` names it. */
+  /** The parent run whose history holds the subagent's card. */
+  readonly announcedBy: string | undefined;
+  /** The parent run that started the task, or last gave it work; `subagent.stop` names it. */
   runId: string | undefined;
   readonly origin: string | undefined;
   readonly driver: string | undefined;
@@ -377,8 +379,12 @@ export interface SessionState {
   readonly cursors: SessionCursors;
   /** The newest entity at the end of each settled run, and whether the run itself sent it. */
   readonly runEnds: Map<string, { entity: AnchorEntity; owned: boolean }>;
-  /** Runs this adapter's own rewinds rolled back, so their events aren't taken for a rewind made in T3. */
+  /** The history's first message, which the start cursor sits before. */
+  firstMessage: { itemId: string; userMessageId: string } | undefined;
+  /** Runs this adapter's own rewinds rolled back (or that need no cut for another reason), so their events aren't taken for a rewind made in T3. */
   readonly rolledBackByUs: Set<string>;
+  /** Runs a rewind took out of the editor's copy (or that never got there); nothing of theirs is sent anymore. */
+  readonly removedRuns: Set<string>;
   /** Runs T3 rolled back on its own, gathered for a moment before the editor hears of the rewind. */
   readonly pendingRollback: Set<string>;
   rollbackTimer: NodeJS.Timeout | undefined;
@@ -466,7 +472,9 @@ function createSessionState(
     rewinding: false,
     cursors: new SessionCursors(),
     runEnds: new Map(),
+    firstMessage: undefined,
     rolledBackByUs: new Set(),
+    removedRuns: new Set(),
     pendingRollback: new Set(),
     rollbackTimer: undefined,
     rewinds: 0,
@@ -637,10 +645,6 @@ const MAX_MIRRORED_RUNS = 16;
 const CHILD_SETTLE_MS = 5_000;
 /** How long a session/load waits for a child thread's history. */
 const CHILD_LOAD_TIMEOUT_MS = 30_000;
-
-function isActiveTaskStatus(status: string | undefined): boolean {
-  return status === "pending" || status === "running" || status === "waiting";
-}
 
 /** A T3 task status as the ACP subagent state the editor's card shows. */
 function subagentState(status: string | undefined): acp.StateUpdate | null {
@@ -1833,6 +1837,8 @@ export class T3AcpAgent {
         if (value.event.type === "runtime-request.updated") this.trackApprovalResolution(session, value.event.payload);
         this.trackRun(session, value.event);
         this.trackThreadSettings(session, value.event);
+        const eventRun = eventRunId(value.event);
+        if (eventRun !== undefined && session.removedRuns.has(eventRun) && (value.event.type === "turn-item.updated" || value.event.type === "plan.updated")) continue;
         const active = session.active;
         const late = this.isLateChildItem(session, value.event) && eventRunId(value.event) !== active?.runId;
         if (active !== undefined && active.outcome === undefined && !late && !this.belongsToMirror(session, active, value.event)) {
@@ -1877,6 +1883,7 @@ export class T3AcpAgent {
     // A subagent's editor thread starts untitled, so its title goes out with its history too.
     this.trackTitle(session, projection.thread, session.history === undefined || session.subagent !== undefined);
     const runs = Array.isArray(projection.runs) ? projection.runs : [];
+    const runsBefore = new Set(session.runs.keys());
     session.runs.clear();
     for (const run of runs) {
       if (isObject(run) && typeof run.id === "string" && typeof run.status === "string") {
@@ -1913,6 +1920,10 @@ export class T3AcpAgent {
     }
     if (history === "absorb") session.muted = false;
     const active = session.active;
+    // A rewind made in T3 while cut off. A prompt whose own run it removed ends first; otherwise the
+    // cut comes first, so it doesn't take what the prompt's run sends below.
+    const promptRewound = active !== undefined && runs.some((run) => isObject(run) && run.userMessageId === active.messageId && run.status === "rolled_back");
+    if (history === undefined && !promptRewound) this.catchUpRollback(session, projection, runsBefore);
     if (active !== undefined && active.outcome === undefined) {
       for (const run of runs) {
         if (!isObject(run) || run.userMessageId !== active.messageId || typeof run.id !== "string") continue;
@@ -1931,6 +1942,7 @@ export class T3AcpAgent {
         if (run.status !== "rolled_back") this.afterRunEvent(session, { type: "run.updated", payload: run });
       }
     }
+    if (history === undefined && promptRewound) this.catchUpRollback(session, projection, runsBefore);
     session.snapshotSeen = true;
     for (const waiter of session.snapshotWaiters.splice(0)) waiter();
     if (session.subagent !== undefined) this.settleChildWatch(session, 0);
@@ -1941,8 +1953,14 @@ export class T3AcpAgent {
    * mirroring its run, so a run still going continues where the history left off.
    */
   private takeHistory(session: SessionState, projection: Record<string, unknown>, history: "replay" | "absorb"): void {
+    // Runs rewound before now aren't part of the history the editor gets.
+    for (const run of threadRuns(projection)) {
+      if (run.status !== "rolled_back") continue;
+      session.removedRuns.add(run.id);
+      session.rolledBackByUs.add(run.id);
+    }
     const visible = Array.isArray(projection.visibleTurnItems) ? projection.visibleTurnItems : undefined;
-    const items: T3TurnItem[] =
+    const recorded: T3TurnItem[] =
       visible !== undefined
         ? visible
             .filter((entry): entry is Record<string, unknown> => isObject(entry) && isObject(entry.item))
@@ -1952,6 +1970,7 @@ export class T3AcpAgent {
             .filter((item): item is Record<string, unknown> => isObject(item))
             .sort((left, right) => (typeof left.ordinal === "number" ? left.ordinal : 0) - (typeof right.ordinal === "number" ? right.ordinal : 0))
             .map((item) => item as T3TurnItem);
+    const items = recorded.filter((item) => typeof item.runId !== "string" || !session.removedRuns.has(item.runId));
     const views = new Map<string, TurnView>();
     session.muted = history === "absorb";
     // A full replay rebuilds the session's cursors; one without replay announces none for its history.
@@ -2294,7 +2313,7 @@ export class T3AcpAgent {
     // A session closed while the fetch waited for a slot skips it.
     const fetch: Promise<void> = this.limitFetch(() => (session.closed ? Promise.resolve(undefined) : this.client.turnItem(threadId, itemId)))
       .then((full) => {
-        if (session.closed) return;
+        if (session.closed || (view.runId !== undefined && session.removedRuns.has(view.runId))) return;
         if (!isObject(full) || full.id !== itemId) return;
         this.sendTool(session, view, full as T3TurnItem);
       })
@@ -2739,6 +2758,7 @@ export class T3AcpAgent {
     child.subagent = {
       parent,
       subagentId,
+      announcedBy: runId,
       runId,
       origin: typeof item.origin === "string" ? item.origin : undefined,
       driver: typeof item.driver === "string" ? item.driver : undefined,
@@ -2830,7 +2850,7 @@ export class T3AcpAgent {
   }
 
   /** Native Claude subagents and T3's own delegated tasks can be stopped; other providers' cannot. */
-  private canStopTask(link: SubagentLink): boolean {
+  private canStopTask(link: Pick<SubagentLink, "origin" | "driver">): boolean {
     return link.origin === "app_owned" || (link.origin === "provider_native" && link.driver === "claudeAgent");
   }
 
@@ -3012,6 +3032,7 @@ export class T3AcpAgent {
     if (!isObject(payload) || typeof payload.id !== "string" || typeof payload.status !== "string") return;
     const runId = payload.id;
     const userMessageId = typeof payload.userMessageId === "string" ? payload.userMessageId : undefined;
+    if (session.removedRuns.has(runId)) return;
     if (payload.status === "rolled_back") {
       if (!session.rolledBackByUs.has(runId)) this.noteT3Rollback(session, runId);
       return;
@@ -3056,13 +3077,11 @@ export class T3AcpAgent {
       end = own !== undefined ? { entity: own, owned: true } : end === undefined ? undefined : { entity: end.entity, owned: false };
       if (end !== undefined && isSettledRun(run.status)) session.runEnds.set(run.id, end);
     }
-    if (!announce || !this.acceptsCursors) return;
     const first = runs[0];
     const firstItem = first === undefined ? undefined : runUserItem.get(first.id);
-    if (this.acceptsRewind && first !== undefined && firstItem !== undefined) {
-      const cursor = session.cursors.add(undefined, first.userMessageId, anchorAt({ type: "user_message", messageId: firstItem }, "before"), { fork: false, rewind: true }, true);
-      if (cursor !== null) this.sendCursorUpdate(session, cursorUpdate(cursor, true));
-    }
+    session.firstMessage = first === undefined || firstItem === undefined ? undefined : { itemId: firstItem, userMessageId: first.userMessageId };
+    if (!announce || !this.acceptsCursors) return;
+    if (this.acceptsRewind) this.announceStart(session);
     runs.forEach((run, index) => {
       const runEnd = session.runEnds.get(run.id);
       if (runEnd === undefined) return;
@@ -3073,6 +3092,16 @@ export class T3AcpAgent {
       const cursor = session.cursors.add(run.id, run.userMessageId, anchor, { fork: true, rewind: this.acceptsRewind && !continued }, nextItem !== undefined || runEnd.owned);
       if (cursor !== null) this.sendCursorUpdate(session, cursorUpdate(cursor, true));
     });
+  }
+
+  /** The cursor before the first message, to rewind everything. */
+  private announceStart(session: SessionState): CursorEntry | undefined {
+    const first = session.firstMessage;
+    if (first === undefined) return undefined;
+    const cursor = session.cursors.add(undefined, first.userMessageId, anchorAt({ type: "user_message", messageId: first.itemId }, "before"), { fork: false, rewind: true }, true);
+    if (cursor === null) return undefined;
+    this.sendCursorUpdate(session, cursorUpdate(cursor, true));
+    return cursor;
   }
 
   /** session/rewind: rolls the T3 thread back to just after the cursor's run (or to its start). */
@@ -3097,20 +3126,21 @@ export class T3AcpAgent {
       if (session.threadId !== undefined) {
         const threadId = session.threadId;
         await this.stopForRewind(session);
-        const projection = await this.client.threadProjection(threadId, REWIND_FIELDS);
-        this.ensureOpen(session);
-        const runs = threadRuns(projection).filter((run) => run.status !== "rolled_back");
-        const keptIndex = parsed.runId === undefined ? -1 : runs.findIndex((run) => run.id === parsed.runId);
-        if (parsed.runId !== undefined && (keptIndex < 0 || !isSettledRun(runs[keptIndex]!.status))) {
-          throw new acp.RequestError(-32602, `Cursor ${params.cursorId} names a T3 run that is no longer in the thread.`);
-        }
-        removed = runs.slice(keptIndex + 1);
-        const firstRemoved = removed[0];
-        if (firstRemoved !== undefined) {
-          const step = revertSteps(projection).find((candidate) => candidate.runId === firstRemoved.id && candidate.previousRunId === parsed.runId);
-          if (step === undefined) {
-            throw new acp.RequestError(-32602, "T3 can't rewind to this point: the message after it continues an earlier one, or T3 kept no checkpoint there.");
+        let plan = await this.planRewind(session, threadId, params.cursorId, parsed.runId);
+        if (await this.stopRemovedTasks(session, threadId, plan)) {
+          // T3 may have started a run to hand the agent a stopped task's result; that one goes too.
+          plan = await this.planRewind(session, threadId, params.cursorId, parsed.runId);
+          // Its events may still be on their way.
+          for (const run of plan.removed) if (!session.runs.has(run.id)) session.runs.set(run.id, run.status);
+          if ([...session.runs.values()].some((status) => isActiveRunStatus(status))) {
+            // Tasks still working now belong to the runs that stay, and a thread stop would end them too.
+            await this.stopForRewind(session, plan.tasks.length > 0);
+            plan = await this.planRewind(session, threadId, params.cursorId, parsed.runId);
           }
+        }
+        removed = plan.removed;
+        const step = plan.step;
+        if (step !== undefined) {
           for (const run of removed) session.rolledBackByUs.add(run.id);
           info(`rewinding T3 thread ${threadId} to before message ${step.userMessageId}`);
           try {
@@ -3138,12 +3168,88 @@ export class T3AcpAgent {
     }
   }
 
-  /** A rewind cancels the session's work first: the editor's prompt, then any other T3 run. */
-  private async stopForRewind(session: SessionState): Promise<void> {
+  /** What a rewind to just after `keptRunId` removes, and the T3 checkpoint it uses (none when nothing is removed). */
+  private async planRewind(
+    session: SessionState,
+    threadId: string,
+    cursorId: string,
+    keptRunId: string | undefined,
+  ): Promise<{ removed: ThreadRun[]; step: RevertStep | undefined; tasks: WorkingTask[] }> {
+    const projection = await this.client.threadProjection(threadId, REWIND_FIELDS);
+    this.ensureOpen(session);
+    const runs = threadRuns(projection).filter((run) => run.status !== "rolled_back");
+    const keptIndex = keptRunId === undefined ? -1 : runs.findIndex((run) => run.id === keptRunId);
+    if (keptRunId !== undefined && (keptIndex < 0 || !isSettledRun(runs[keptIndex]!.status))) {
+      throw new acp.RequestError(-32602, `Cursor ${cursorId} names a T3 run that is no longer in the thread.`);
+    }
+    const removed = runs.slice(keptIndex + 1);
+    const firstRemoved = removed[0];
+    const step = firstRemoved === undefined ? undefined : revertSteps(projection).find((candidate) => candidate.runId === firstRemoved.id && candidate.previousRunId === keptRunId);
+    if (firstRemoved !== undefined && step === undefined) {
+      throw new acp.RequestError(-32602, "T3 can't rewind to this point: the message after it continues an earlier one, or T3 kept no checkpoint there.");
+    }
+    return { removed, step, tasks: workingTasks(projection) };
+  }
+
+  /**
+   * Stops the subagents and delegated tasks the removed runs left working, as ACP asks of a rewind,
+   * and waits for them to end. Before the rollback, since T3 stops a subagent through the turn that
+   * started it. False when there were none.
+   */
+  private async stopRemovedTasks(session: SessionState, threadId: string, plan: { removed: ThreadRun[]; tasks: WorkingTask[] }): Promise<boolean> {
+    const removed = new Set(plan.removed.map((run) => run.id));
+    const doomed = plan.tasks.filter((task) => removed.has(task.runId));
+    if (doomed.length === 0) return false;
+    info(`stopping ${doomed.length} subagent(s) of the runs a rewind removes`);
+    const stopAll = () => this.client.stopThread(threadId).catch((error: unknown) => warn(`could not stop the T3 thread: ${describeError(error)}`));
+    // T3's own Stop reaches every kind of task and doesn't wake the agent with their results, but it
+    // also ends the tasks of the runs that stay. With such tasks, each removed one is stopped alone.
+    if (doomed.length === plan.tasks.length || doomed.some((task) => !this.canStopTask(task) || (task.origin === "app_owned" && task.childThreadId === undefined))) {
+      await stopAll();
+    } else {
+      const stopped = await Promise.all(
+        doomed.map(async (task) => {
+          try {
+            await this.client.stopSubagent(threadId, task.runId, task.subagentId);
+            // A delegated task ends with its thread's work, its own subagents' included.
+            if (task.origin === "app_owned") await this.client.stopThread(task.childThreadId!);
+            return true;
+          } catch (error) {
+            warn(`could not stop the T3 subagent: ${describeError(error)}`);
+            return false;
+          }
+        }),
+      );
+      if (stopped.includes(false)) await stopAll();
+    }
+    const deadline = Date.now() + REWIND_STOP_MS;
+    const ids = new Set(doomed.map((task) => task.subagentId));
+    for (;;) {
+      this.ensureOpen(session);
+      const projection = await this.client.threadProjection(threadId, ["subagents"]).catch((error: unknown) => {
+        debug(`could not check the stopped subagents: ${describeError(error)}`);
+        return undefined;
+      });
+      if (projection !== undefined && !workingTasks(projection).some((task) => ids.has(task.subagentId))) return true;
+      if (Date.now() >= deadline) throw new acp.RequestError(-32603, "A T3 subagent of the removed messages didn't stop in time; try the rewind again.");
+      await pause(this.options.rollbackPollMs ?? 250);
+    }
+  }
+
+  /** A rewind cancels the session's work first: the editor's prompt, then any other T3 run (`runsOnly`: not the thread's subagents). */
+  private async stopForRewind(session: SessionState, runsOnly = false): Promise<void> {
     const busy = () => session.active !== undefined || [...session.runs.values()].some((status) => isActiveRunStatus(status));
     if (!busy()) return;
     if (session.active !== undefined) this.cancel({ sessionId: session.sessionId });
-    if ([...session.runs.values()].some((status) => isActiveRunStatus(status)) && session.threadId !== undefined) {
+    const threadId = session.threadId;
+    const active = [...session.runs].filter(([, status]) => isActiveRunStatus(status));
+    let stopThread = active.length > 0;
+    if (runsOnly && threadId !== undefined) {
+      const stops = active.map(([runId, status]) => (status === "queued" ? this.client.cancelQueuedRun(threadId, runId) : this.client.interruptRun(threadId, runId)));
+      // A run still preparing accepts neither.
+      stopThread = (await Promise.allSettled(stops)).some((stop) => stop.status === "rejected");
+    }
+    if (stopThread && session.threadId !== undefined) {
       await this.client.stopThread(session.threadId).catch((error: unknown) => warn(`could not stop the T3 thread: ${describeError(error)}`));
     }
     const deadline = Date.now() + REWIND_STOP_MS;
@@ -3189,8 +3295,11 @@ export class T3AcpAgent {
       session.runs.delete(runId);
       // Handled: T3's own rolled_back events for these runs don't start another rewind.
       session.rolledBackByUs.add(runId);
+      session.removedRuns.add(runId);
       session.pendingRollback.delete(runId);
     }
+    if (keptRunId === undefined) session.firstMessage = undefined;
+    this.dropRemovedChildren(session);
     session.rewinds += 1;
     const end = keptRunId === undefined ? undefined : session.runEnds.get(keptRunId);
     const kept = keptRunId === undefined ? undefined : session.cursors.currentFor(keptRunId);
@@ -3203,6 +3312,44 @@ export class T3AcpAgent {
       const cursor = session.cursors.add(keptRunId, kept?.userMessageId, anchorAt(end.entity, "after"), { fork: true, rewind: this.acceptsRewind }, end.owned);
       if (cursor !== null) this.sendCursorUpdate(session, cursorUpdate(cursor, true));
     }
+  }
+
+  /** Ends the subagent sessions whose card a rewind removed; the editor hears nothing more from them. */
+  private dropRemovedChildren(session: SessionState): void {
+    for (const [childThreadId, child] of [...session.children]) {
+      const link = child.subagent;
+      if (link === undefined) continue;
+      if (link.announcedBy !== undefined && session.removedRuns.has(link.announcedBy)) {
+        session.children.delete(childThreadId);
+        this.closeSessionState(child, "The thread was rewound to before this subagent.");
+      } else if (link.runId !== undefined && session.removedRuns.has(link.runId)) {
+        // An earlier task's card stays; only the work a removed run gave it is gone, updates included.
+        link.runId = link.announcedBy;
+        if (isActiveTaskStatus(link.status)) link.status = "interrupted";
+        this.announceChild(session, child, link, {});
+        this.settleChildWatch(child, CHILD_SETTLE_MS);
+      }
+    }
+  }
+
+  /**
+   * After a reconnect: the rewinds made in T3 meanwhile, whose events never arrived. The snapshot has
+   * every run, so the editor's copy is cut at once, before newer runs add to it.
+   */
+  private catchUpRollback(session: SessionState, projection: unknown, runsBefore: ReadonlySet<string>): void {
+    if (session.subagent !== undefined || !this.acceptsRewind) return;
+    const runs = threadRuns(projection);
+    const missed = runs.filter((run) => run.status === "rolled_back" && !session.rolledBackByUs.has(run.id));
+    // A run that came and went while cut off never reached the editor.
+    const shown = missed.filter((run) => runsBefore.has(run.id) || session.ownRunIds.has(run.id));
+    for (const run of missed) {
+      if (shown.includes(run)) continue;
+      session.removedRuns.add(run.id);
+      session.rolledBackByUs.add(run.id);
+    }
+    if (shown.length === 0) return;
+    if (session.rewinding) for (const run of shown) this.noteT3Rollback(session, run.id);
+    else this.cutAtRollback(session, runs, new Set(shown.map((run) => run.id)));
   }
 
   /** A run rolled back by a rewind made in T3 itself; the editor hears once all its runs are in. */
@@ -3237,13 +3384,25 @@ export class T3AcpAgent {
       for (const runId of left) this.noteT3Rollback(session, runId);
       return;
     }
+    this.cutAtRollback(session, runs, pending);
+  }
+
+  /** The cut itself: `runs` are the thread's now, `pending` the ones T3 rolled back that the editor still has. */
+  private cutAtRollback(session: SessionState, runs: ReadonlyArray<ThreadRun>, pending: ReadonlySet<string>): void {
     const cutAt = Math.min(...runs.filter((run) => pending.has(run.id)).map((run) => run.ordinal));
     if (!Number.isFinite(cutAt)) return;
     const kept = runs.filter((run) => run.ordinal < cutAt && run.status !== "rolled_back").at(-1);
     // Every rolled-back run after the kept one, including those whose event hasn't arrived yet; not
     // runs started in T3 since.
     const removed = new Set(runs.filter((run) => run.ordinal > (kept?.ordinal ?? -Infinity) && run.status === "rolled_back").map((run) => run.id));
-    const cursor = session.cursors.currentFor(kept?.id);
+    let cursor = session.cursors.currentFor(kept?.id);
+    const end = kept === undefined ? undefined : session.runEnds.get(kept.id);
+    // A resumed session announced no cursors for its history; the rewind needs one to name.
+    if (cursor === undefined && kept === undefined) cursor = this.announceStart(session);
+    if (cursor === undefined && kept !== undefined && end !== undefined) {
+      cursor = session.cursors.add(kept.id, kept.userMessageId, anchorAt(end.entity, "after"), { fork: true, rewind: true }, end.owned) ?? undefined;
+      if (cursor !== undefined) this.sendCursorUpdate(session, cursorUpdate(cursor, true));
+    }
     if (cursor === undefined) {
       debug("T3 rewound the thread to a point the editor holds no cursor for; its copy stays until reopened");
       return;

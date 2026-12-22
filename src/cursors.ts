@@ -4,10 +4,13 @@
  *
  * Each cursor sits after one settled T3 run, so a fork copies the thread through that run and a
  * rewind removes every run after it. One more, the start cursor, sits before the first message and
- * can only rewind. Cursor ids are `t3:<runId>` (or `t3:start`), with a `:<n>` suffix when the same
- * position is announced again after a rewind invalidated the earlier id. Since an id names its run,
- * one the editor kept from an earlier adapter process still works while that run is in the thread.
+ * can only rewind. Cursor ids are `t3:<runId>~<tag>` (or `t3:start~<tag>`), with a new random tag each
+ * time a position is announced, so no id is given out twice, not even by another adapter process.
+ * Since an id names its run, one the editor kept from an earlier process still works while that run
+ * is in the thread.
  */
+
+import { randomBytes } from "node:crypto";
 
 import type * as acpUnstable from "@agentclientprotocol/sdk/unstable";
 
@@ -43,9 +46,9 @@ export function anchorAt(entity: AnchorEntity, position: "before" | "after"): ac
 /** The run a cursor id names (`undefined` for the start), or null when it isn't one of ours. */
 export function parseCursorId(cursorId: string): { runId: string | undefined } | null {
   if (!cursorId.startsWith(PREFIX)) return null;
-  let rest = cursorId.slice(PREFIX.length);
-  const suffix = /:(\d+)$/.exec(rest);
-  if (suffix !== null) rest = rest.slice(0, suffix.index);
+  // Adapters before the random tags ended a repeated position's id in `:<n>`; editors may still hold
+  // those. T3's own run ids end in `:ordinal:<n>`, which stays.
+  const rest = cursorId.slice(PREFIX.length).replace(/~[0-9a-f]+$|(?<!:ordinal):\d+$/, "");
   if (rest === "") return null;
   return { runId: rest === START ? undefined : rest };
 }
@@ -60,8 +63,8 @@ export class SessionCursors {
   private readonly current = new Map<string, string>();
   /** Ids a rewind invalidated, refused from then on. */
   private readonly invalid = new Set<string>();
-  /** How many ids each position has had, for the next id's suffix. */
-  private readonly issued = new Map<string, number>();
+  /** Positions this process has announced a cursor at. */
+  private readonly announced = new Set<string>();
 
   /** Notes an update going to the editor; messages and tool calls become the newest entity. */
   noteUpdate(update: { sessionUpdate: string; messageId?: unknown; toolCallId?: unknown }): void {
@@ -112,7 +115,7 @@ export class SessionCursors {
    */
   mayName(cursorId: string, runId: string | undefined): boolean {
     if (this.invalid.has(cursorId)) return false;
-    return this.entries.has(cursorId) || (this.issued.get(runId ?? "") ?? 0) === 0;
+    return this.entries.has(cursorId) || !this.announced.has(runId ?? "");
   }
 
   /**
@@ -129,11 +132,8 @@ export class SessionCursors {
   ): CursorEntry | null {
     const key = runId ?? "";
     if (this.current.has(key)) return null;
-    // Never an id given out or refused before, even one only an earlier process announced.
-    let count = this.issued.get(key) ?? 0;
-    let id = cursorIdFor(runId, count);
-    while (this.invalid.has(id) || this.entries.has(id)) id = cursorIdFor(runId, ++count);
-    this.issued.set(key, count + 1);
+    this.announced.add(key);
+    const id = `${PREFIX}${runId ?? START}~${randomBytes(8).toString("hex")}`;
     const entry: CursorEntry = { id, runId, userMessageId, anchor, anchorOwned, ...capabilities };
     this.entries.set(id, entry);
     this.current.set(key, id);
@@ -145,13 +145,6 @@ export class SessionCursors {
   invalidate(cursorId: string): void {
     const entry = this.entries.get(cursorId);
     this.invalid.add(cursorId);
-    // Ids at a position count up, so one an earlier process gave out implies the lower ones were too.
-    const parsed = parseCursorId(cursorId);
-    const suffix = /:(\d+)$/.exec(cursorId);
-    if (parsed !== null && suffix !== null) {
-      const key = parsed.runId ?? "";
-      this.issued.set(key, Math.max(this.issued.get(key) ?? 0, Number(suffix[1]) + 1));
-    }
     this.entries.delete(cursorId);
     if (entry !== undefined && this.current.get(entry.runId ?? "") === cursorId) this.current.delete(entry.runId ?? "");
   }
@@ -182,10 +175,6 @@ export class SessionCursors {
     this.entitiesSinceCursor = 0;
     return outliving;
   }
-}
-
-function cursorIdFor(runId: string | undefined, count: number): string {
-  return `${PREFIX}${runId ?? START}${count === 0 ? "" : `:${count}`}`;
 }
 
 /** The entity an anchor points at. */

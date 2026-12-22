@@ -35,8 +35,19 @@ export interface ThreadRun {
   readonly status: string;
 }
 
+/** A subagent or delegated task of the thread that is still working. */
+export interface WorkingTask {
+  readonly subagentId: string;
+  /** The run that started it (or last gave it work). */
+  readonly runId: string;
+  readonly origin: string | undefined;
+  readonly driver: string | undefined;
+  /** Its own thread; none for a task on a linked machine. */
+  readonly childThreadId: string | undefined;
+}
+
 /** The projection fields the rewind and fork helpers read. */
-export const REWIND_FIELDS = ["runs", "checkpoints", "checkpointScopes"] as const;
+export const REWIND_FIELDS = ["runs", "checkpoints", "checkpointScopes", "subagents"] as const;
 
 const SETTLED_RUN_STATUSES = new Set(["completed", "failed", "cancelled", "interrupted"]);
 
@@ -148,6 +159,23 @@ export function threadRuns(projection: unknown): ThreadRun[] {
       return [{ id, ordinal, userMessageId, status }];
     })
     .sort((left, right) => left.ordinal - right.ordinal);
+}
+
+/** Whether a T3 subagent or delegated task is still going. */
+export function isActiveTaskStatus(status: string | undefined): boolean {
+  return status === "pending" || status === "running" || status === "waiting";
+}
+
+/** The thread's subagents and delegated tasks that are still working. */
+export function workingTasks(projection: unknown): WorkingTask[] {
+  if (!isObject(projection)) return [];
+  return (Array.isArray(projection.subagents) ? projection.subagents : []).flatMap((raw): WorkingTask[] => {
+    if (!isObject(raw)) return [];
+    const subagentId = str(raw.id);
+    const runId = str(raw.runId);
+    if (subagentId === undefined || runId === undefined || !isActiveTaskStatus(str(raw.status))) return [];
+    return [{ subagentId, runId, origin: str(raw.origin), driver: str(raw.driver), childThreadId: str(raw.childThreadId) }];
+  });
 }
 
 /** Whether a run has ended (and T3 can rewind or fork after it). */
